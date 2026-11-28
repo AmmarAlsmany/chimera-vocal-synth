@@ -231,6 +231,7 @@ impl EnglishG2P {
     /// Exact dictionary entries are checked first, so irregular forms and stems ending
     /// in `-s` or `-ed` are never split.
     fn inflected(&self, clean: &str) -> Option<Vec<Segment>> {
+        self.dict.as_ref()?;
         if let Some(stem) = clean.strip_suffix("'s") {
             let mut segs = self.lookup_stem(stem)?;
             append_s(&mut segs);
@@ -243,18 +244,20 @@ impl EnglishG2P {
             append_s(&mut segs);
             return Some(segs);
         }
-        if let Some(base) = clean.strip_suffix("es")
-            && base.len() >= 2
-            && let Some(mut segs) = self.lookup_stem(base)
-            && segs.last().is_some_and(|s| is_sibilant(&s.ipa) || is_vowel(&s.ipa))
+        // Check bare `-s` before `-es` so words ending in `-es` prefer an existing `-e` stem
+        // (`lases` → `lase` /leɪzɪz/, `wises` → `wise` /waɪzɪz/) over an unrelated shorter stem
+        // (`las`, `wis`), while true `-es` plurals (`foxes`, `heroes`) still fall through below.
+        if let Some(stem) = clean.strip_suffix('s')
+            && !clean.ends_with("ss")
+            && let Some(mut segs) = self.lookup_stem(stem)
         {
             append_s(&mut segs);
             return Some(segs);
         }
-        if let Some(stem) = clean.strip_suffix('s')
-            && !clean.ends_with("ss")
-            && !clean.ends_with("'s")
-            && let Some(mut segs) = self.lookup_stem(stem)
+        if let Some(base) = clean.strip_suffix("es")
+            && base.len() >= 2
+            && let Some(mut segs) = self.lookup_stem(base)
+            && segs.last().is_some_and(|s| is_sibilant(&s.ipa) || is_vowel(&s.ipa))
         {
             append_s(&mut segs);
             return Some(segs);

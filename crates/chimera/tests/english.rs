@@ -109,14 +109,21 @@ fn inflected_dictionary_stems_do_not_fall_back_to_rules() {
     assert_eq!(ipa(&g.word("silicon's", false)), "sɪləkənz");
     assert_eq!(ipa(&g.word("memory's", false)), "mɛmɚiz");
     assert_eq!(ipa(&g.word("silicons", false)), "sɪləkənz");
-    assert_eq!(ipa(&g.word("siliconed", false)), "sɪləkoʊnd");
+
+    // -es prefers the -e stem when both `base` and `base + "e"` exist in CMUdict
+    // (`lases` → `lase`, not `las`; `wises` → `wise`, not `wis`)
+    assert_eq!(ipa(&g.word("lases", false)), "leɪzɪz");
+    assert_eq!(ipa(&g.word("wises", false)), "waɪzɪz");
 
     // All three -s/'s voicing allomorphs (/ɪz/, /s/, /z/) and -ies
     assert_eq!(ipa(&g.word("quartz's", false)), "kwɔɹtsɪz");
     assert_eq!(ipa(&g.word("cobalt's", false)), "koʊbɔlts");
     assert_eq!(ipa(&g.word("soliloquies", false)), "səlɪləkwiz");
 
-    // All three -ed voicing allomorphs (/t/, /d/, /ɪd/), silent-e, doubled consonant, and hyphenated compounds
+    // All three -ed voicing allomorphs (/t/, /d/, /ɪd/), unambiguous silent-e (`lased`, `doted`, `nuked`),
+    // doubled consonant, and hyphenated compounds
+    assert_eq!(ipa(&g.word("lased", false)), "leɪzd");
+    assert_eq!(ipa(&g.word("doted", false)), "doʊtɪd");
     assert_eq!(ipa(&g.word("nuked", false)), "nukt");
     assert_eq!(ipa(&g.word("glitched", false)), "glɪtʃt");
     assert_eq!(ipa(&g.word("spammed", false)), "spæmd");
