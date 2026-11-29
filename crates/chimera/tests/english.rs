@@ -129,7 +129,15 @@ fn inflected_dictionary_stems_do_not_fall_back_to_rules() {
     assert_eq!(ipa(&g.word("spammed", false)), "spæmd");
     assert_eq!(ipa(&g.word("blogged", false)), "blɔgd");
     assert_eq!(ipa(&g.word("cobaltted", false)), "koʊbɔltɪd");
+    assert_eq!(ipa(&g.word("moussed", false)), "must");
+    assert_eq!(ipa(&g.word("combated", false)), "kɑmbætɪd");
     assert_eq!(ipa(&g.word("silicon-born's", false)), "sɪləkənbɔɹnz");
+    assert_eq!(ipa(&g.word("cul-de-sac's", false)), "kʌldɪsæks");
+    assert_eq!(ipa(&g.word("cul-de-sacs", false)), "kʌldɪsæks");
+
+    // Stressed CVC stem (`pris` /pɹɪs/) is not hijacked for an undoubled `-ed` word whose
+    // silent-e stem (`prise`) is missing from CMUdict: `prised` keeps rule fallback `/pɹaɪsd/`.
+    assert_eq!(ipa(&g.word("prised", false)), "pɹaɪsd");
 
     // Without a loaded dictionary, rule fallback stays unchanged
     assert_eq!(ipa(&EnglishG2P::new().word("silicon's", false)), "saɪlaɪkɑns");

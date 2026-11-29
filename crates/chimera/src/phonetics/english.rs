@@ -198,6 +198,11 @@ impl EnglishG2P {
             }
             return segs;
         }
+        // regular English inflections of a dictionary stem ('s, -s/-es/-ies, -ed/-d/-ied);
+        // tried before hyphen-splitting so whole hyphenated stems like `cul-de-sac's` match
+        if let Some(segs) = self.inflected(clean) {
+            return segs;
+        }
         // hyphenated compounds
         if clean.contains('-') {
             let mut segments = Vec::new();
@@ -209,10 +214,6 @@ impl EnglishG2P {
                 segments.append(&mut component);
             }
             return segments;
-        }
-        // regular English inflections of a dictionary stem ('s, -s/-es/-ies, -ed/-d/-ied)
-        if let Some(segs) = self.inflected(clean) {
-            return segs;
         }
         letter_to_sound(clean)
     }
@@ -281,14 +282,27 @@ impl EnglishG2P {
                 && !matches!(last, b'w' | b'x' | b'y')
                 && (b.len() < 3 || !is_ascii_vowel(b[b.len() - 3]));
             let stem_segs = if doubled {
-                // Stems naturally end in -ll/-ss/-ff/-zz ("call", "pass", "buzz"), so try base first there.
+                // Stems naturally end in -ll/-ss/-ff/-zz ("call", "pass", "buzz"), so try base first there;
+                // fall back to `{base}e` last for silent-e stems like `mousse` ("moussed").
                 if matches!(last, b'l' | b's' | b'f' | b'z') {
-                    self.lookup_stem(base).or_else(|| self.lookup_stem(&base[..base.len() - 1]))
+                    self.lookup_stem(base)
+                        .or_else(|| self.lookup_stem(&base[..base.len() - 1]))
+                        .or_else(|| self.lookup_stem(&format!("{base}e")))
                 } else {
-                    self.lookup_stem(&base[..base.len() - 1]).or_else(|| self.lookup_stem(base))
+                    self.lookup_stem(&base[..base.len() - 1])
+                        .or_else(|| self.lookup_stem(base))
+                        .or_else(|| self.lookup_stem(&format!("{base}e")))
                 }
             } else if silent_e_first {
-                self.lookup_stem(&format!("{base}e")).or_else(|| self.lookup_stem(base))
+                // Stressed CVC stems double before `-ed` ("hopped"), so an undoubled CVC word
+                // without `{base}e` in CMUdict only falls back to `base` when its last vowel is
+                // unstressed ("combated" -> "combat"); stressed bare hits like `pris` /pɹɪs/
+                // for "prised" are unrelated words and fall through to rules.
+                self.lookup_stem(&format!("{base}e")).or_else(|| {
+                    let segs = self.lookup_stem(base)?;
+                    let last_v = segs.iter().rev().find(|s| is_vowel(&s.ipa))?;
+                    (last_v.stress == Some(0)).then_some(segs)
+                })
             } else {
                 self.lookup_stem(base).or_else(|| self.lookup_stem(&format!("{base}e")))
             };
