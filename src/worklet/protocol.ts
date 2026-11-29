@@ -32,6 +32,8 @@ export type ToWorklet =
   | { type: "beat"; steps?: (BeatStep | null)[]; bpm?: number; swing?: number; playing?: boolean; preset?: string | null }
   /** end the open-ended gestures with this tag now (a sung note released) */
   | { type: "release"; tag: number }
+  /** the vibrato depth (cents) of sung notes already scheduled */
+  | { type: "sungVibrato"; cents: number }
   /** play one beatbox sound as soon as the mouth can make it */
   | { type: "beatHit"; id: string; note?: number; accent?: number };
 

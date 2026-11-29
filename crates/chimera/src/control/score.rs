@@ -354,6 +354,13 @@ impl GestureScore {
         self.end = end;
     }
 
+    /// Give every vibrato gesture already scheduled a new depth (cents): the plans bake it in.
+    pub fn set_vibrato(&mut self, cents: f64) {
+        for g in self.gestures.iter_mut().filter(|g| g.targets.has(ControlKey::VIBRATO)) {
+            g.targets.set(ControlKey::VIBRATO, cents);
+        }
+    }
+
     /// Drop gestures that have fully finished before time t.
     pub fn prune(&mut self, t: f64) {
         if self.gestures.is_empty() {

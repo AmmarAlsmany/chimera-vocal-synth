@@ -434,6 +434,10 @@ export class AudioEngine {
     this.send({ type: "release", tag });
   }
 
+  setSungVibrato(cents: number): void {
+    this.send({ type: "sungVibrato", cents });
+  }
+
   /** Gestures planned on the main thread, times relative to arrival + lead (live playing). */
   scheduleGestures(gestures: import("../wasm/types.ts").Gesture[], lead = 0.006): void {
     this.send({ type: "schedule", gestures, segments: [], end: 0, id: ++this.speakId, replace: false, lead });

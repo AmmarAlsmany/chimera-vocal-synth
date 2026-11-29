@@ -746,7 +746,10 @@ impl Core {
 
     fn apply_params(&mut self) {
         let p = self.params;
-        self.singer.vibrato = p.vibrato as f64;
+        if self.singer.vibrato != p.vibrato as f64 {
+            self.singer.vibrato = p.vibrato as f64;
+            self.engine.set_sung_vibrato(self.singer.vibrato);
+        }
         // while singing, the notes' own gestures carry the vibrato: a base depth would shake the onset
         let depth = if self.mode == Mode::Play { p.vibrato as f64 } else { 0.0 };
         // the Breath and Bright dials glide, with the pressure and slide on them (`render`)

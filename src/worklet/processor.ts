@@ -145,6 +145,9 @@ class ChimeraProcessor extends AudioWorkletProcessor {
       case "release":
         x.engine_release(h, m.tag);
         break;
+      case "sungVibrato":
+        x.engine_set_sung_vibrato(h, m.cents);
+        break;
       case "beat": {
         const n = m.steps ? writeSteps(this.mem, x.engine_records(h), m.steps) : 0;
         x.engine_set_beat(h, m.steps ? 1 : 0, n, m.bpm ?? NaN, m.swing ?? NaN, m.playing === undefined ? 2 : m.playing ? 1 : 0);

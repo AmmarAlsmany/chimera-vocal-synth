@@ -296,6 +296,13 @@ pub unsafe extern "C" fn engine_release(h: *mut Handle, tag: f64) {
 /// # Safety
 /// `h` must be a live handle.
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn engine_set_sung_vibrato(h: *mut Handle, cents: f64) {
+    handle!(h).engine.set_sung_vibrato(cents);
+}
+
+/// # Safety
+/// `h` must be a live handle.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn engine_clock(h: *mut Handle) -> f64 {
     handle!(h).engine.clock()
 }
