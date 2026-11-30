@@ -69,6 +69,32 @@ fn homograph(w: &str) -> Option<&'static str> {
     })
 }
 
+/// Known English heteronyms whose CMUdict entry stores only one of two distinct readings
+/// (e.g. `tear` rip vs cry, `consort` verb vs noun). Suffix stripping skips these stems so
+/// inflections missing from CMUdict (`teared`, `consorts`) fall back to rules rather than
+/// locking onto the wrong dictionary reading.
+fn is_heteronym(stem: &str) -> bool {
+    matches!(
+        stem,
+        "tear"
+            | "wind"
+            | "lead"
+            | "read"
+            | "wound"
+            | "bow"
+            | "row"
+            | "sow"
+            | "live"
+            | "close"
+            | "use"
+            | "consort"
+            | "present"
+            | "record"
+            | "dove"
+            | "bass"
+    )
+}
+
 /// monosyllabic function words are unstressed in running speech (and reduce)
 const FUNCTION_WORDS: &str = "a an the of to in on at by for from with as and or but nor so if is am are was were be been do does did has have had will would can could should shall may might must it its i you he she we they me him her us them my your his our their this that than then there not no";
 fn is_function_word(w: &str) -> bool {
@@ -219,7 +245,7 @@ impl EnglishG2P {
     }
 
     fn lookup_stem(&self, stem: &str) -> Option<Vec<Segment>> {
-        if stem.len() < 2 {
+        if stem.len() < 2 || is_heteronym(stem) {
             return None;
         }
         let dict = self.dict.as_ref()?;
@@ -273,6 +299,10 @@ impl EnglishG2P {
         if let Some(base) = clean.strip_suffix("ed")
             && base.len() >= 2
         {
+            let e_stem = format!("{base}e");
+            if is_heteronym(base) || is_heteronym(&e_stem) {
+                return None;
+            }
             let b = base.as_bytes();
             let last = b[b.len() - 1];
             let doubled = b.len() >= 3 && last == b[b.len() - 2] && is_ascii_consonant(last);
@@ -287,24 +317,30 @@ impl EnglishG2P {
                 if matches!(last, b'l' | b's' | b'f' | b'z') {
                     self.lookup_stem(base)
                         .or_else(|| self.lookup_stem(&base[..base.len() - 1]))
-                        .or_else(|| self.lookup_stem(&format!("{base}e")))
+                        .or_else(|| self.lookup_stem(&e_stem))
                 } else {
                     self.lookup_stem(&base[..base.len() - 1])
                         .or_else(|| self.lookup_stem(base))
-                        .or_else(|| self.lookup_stem(&format!("{base}e")))
+                        .or_else(|| self.lookup_stem(&e_stem))
                 }
             } else if silent_e_first {
                 // Stressed CVC stems double before `-ed` ("hopped"), so an undoubled CVC word
                 // without `{base}e` in CMUdict only falls back to `base` when its last vowel is
                 // unstressed ("combated" -> "combat"); stressed bare hits like `pris` /pɹɪs/
                 // for "prised" are unrelated words and fall through to rules.
-                self.lookup_stem(&format!("{base}e")).or_else(|| {
+                self.lookup_stem(&e_stem).or_else(|| {
                     let segs = self.lookup_stem(base)?;
                     let last_v = segs.iter().rev().find(|s| is_vowel(&s.ipa))?;
                     (last_v.stress == Some(0)).then_some(segs)
                 })
             } else {
-                self.lookup_stem(base).or_else(|| self.lookup_stem(&format!("{base}e")))
+                // Non-CVC `-ed`: if both `base` and `base + "e"` are in CMUdict and disagree
+                // (`sein` /saɪn/ vs `seine` /seɪn/ for `seined`), fall back to rules instead of guessing.
+                match (self.lookup_stem(base), self.lookup_stem(&e_stem)) {
+                    (Some(a), Some(b)) if a != b => None,
+                    (Some(a), _) | (None, Some(a)) => Some(a),
+                    (None, None) => None,
+                }
             };
             if let Some(mut segs) = stem_segs {
                 append_ed(&mut segs);

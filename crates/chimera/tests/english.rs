@@ -139,6 +139,14 @@ fn inflected_dictionary_stems_do_not_fall_back_to_rules() {
     // silent-e stem (`prise`) is missing from CMUdict: `prised` keeps rule fallback `/pɹaɪsd/`.
     assert_eq!(ipa(&g.word("prised", false)), "pɹaɪsd");
 
+    // Ambiguous non-CVC bare vs silent-e stems (`sein` /saɪn/ vs `seine` /seɪn/) and known
+    // heteronym stems (`tear`, `consort`) fall back to rules just as `main` does, while
+    // `womens'` improves from /woʊmɛns/ to /wɪmənz/.
+    assert_eq!(ipa(&g.word("seined", false)), "seɪnd");
+    assert_eq!(ipa(&g.word("teared", false)), "tiɹd");
+    assert_eq!(ipa(&g.word("consorts", false)), "kɑnsɔɹts");
+    assert_eq!(ipa(&g.word("womens'", false)), "wɪmənz");
+
     // Without a loaded dictionary, rule fallback stays unchanged
     assert_eq!(ipa(&EnglishG2P::new().word("silicon's", false)), "saɪlaɪkɑns");
 }
