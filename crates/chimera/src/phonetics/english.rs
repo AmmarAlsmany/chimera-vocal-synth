@@ -69,32 +69,6 @@ fn homograph(w: &str) -> Option<&'static str> {
     })
 }
 
-/// Known English heteronyms whose CMUdict entry stores only one of two distinct readings
-/// (e.g. `tear` rip vs cry, `consort` verb vs noun). Suffix stripping skips these stems so
-/// inflections missing from CMUdict (`teared`, `consorts`) fall back to rules rather than
-/// locking onto the wrong dictionary reading.
-fn is_heteronym(stem: &str) -> bool {
-    matches!(
-        stem,
-        "tear"
-            | "wind"
-            | "lead"
-            | "read"
-            | "wound"
-            | "bow"
-            | "row"
-            | "sow"
-            | "live"
-            | "close"
-            | "use"
-            | "consort"
-            | "present"
-            | "record"
-            | "dove"
-            | "bass"
-    )
-}
-
 /// monosyllabic function words are unstressed in running speech (and reduce)
 const FUNCTION_WORDS: &str = "a an the of to in on at by for from with as and or but nor so if is am are was were be been do does did has have had will would can could should shall may might must it its i you he she we they me him her us them my your his our their this that than then there not no";
 fn is_function_word(w: &str) -> bool {
@@ -224,15 +198,12 @@ impl EnglishG2P {
             }
             return segs;
         }
-        // regular English inflections of a dictionary stem ('s, -s/-es/-ies, -ed/-d/-ied);
-        // tried before hyphen-splitting so whole hyphenated stems like `cul-de-sac's` match
-        if let Some(segs) = self.inflected(clean) {
-            return segs;
-        }
-        // hyphenated compounds
+        // hyphenated compounds (before possessive recovery so exact dictionary parts like
+        // `grandmother's` win over whole-compound stem stripping)
         if clean.contains('-') {
+            let split_src = if !lower.starts_with('\'') && lower.ends_with("s'") { lower.as_str() } else { clean };
             let mut segments = Vec::new();
-            for part in clean.split('-') {
+            for part in split_src.split('-') {
                 let mut component = self.word(part, reduce);
                 if reduce && !segments.is_empty() && let Some(first) = component.first_mut() {
                     first.component_start = true;
@@ -241,122 +212,32 @@ impl EnglishG2P {
             }
             return segments;
         }
+        // possessive `'s` / `s'` on a dictionary stem ("silicon's", "memory's", "womens'")
+        if let Some(segs) = self.possessive(&lower, clean) {
+            return segs;
+        }
         letter_to_sound(clean)
     }
 
-    fn lookup_stem(&self, stem: &str) -> Option<Vec<Segment>> {
-        if stem.len() < 2 || is_heteronym(stem) {
+    /// Possessive `'s` or plural possessive `s'` missing from CMUdict whose stem is in the dictionary.
+    fn possessive(&self, lower: &str, clean: &str) -> Option<Vec<Segment>> {
+        let dict = self.dict.as_ref()?;
+        let stem = clean.strip_suffix("'s").or_else(|| {
+            (!lower.starts_with('\'') && lower.ends_with("s'") && !clean.ends_with("ss"))
+                .then(|| clean.strip_suffix('s'))
+                .flatten()
+        })?;
+        if stem.len() < 2 {
             return None;
         }
-        let dict = self.dict.as_ref()?;
         let entry = homograph(stem).or_else(|| dict.get(stem).map(String::as_str))?;
-        (!entry.is_empty()).then(|| arpabet_to_segments(entry))
+        if entry.is_empty() {
+            return None;
+        }
+        let mut segs = arpabet_to_segments(entry);
+        append_s(&mut segs);
+        Some(segs)
     }
-
-    /// Inflected forms missing from CMUdict whose base stem is in the dictionary:
-    /// `'s` possessives, `-s`/`-es`/`-ies` plurals, and `-d`/`-ed`/`-ied` past forms.
-    /// Exact dictionary entries are checked first, so irregular forms and stems ending
-    /// in `-s` or `-ed` are never split.
-    fn inflected(&self, clean: &str) -> Option<Vec<Segment>> {
-        self.dict.as_ref()?;
-        if let Some(stem) = clean.strip_suffix("'s") {
-            let mut segs = self.lookup_stem(stem)?;
-            append_s(&mut segs);
-            return Some(segs);
-        }
-        if let Some(base) = clean.strip_suffix("ies")
-            && base.len() >= 2
-            && let Some(mut segs) = self.lookup_stem(&format!("{base}y"))
-        {
-            append_s(&mut segs);
-            return Some(segs);
-        }
-        // Check bare `-s` before `-es` so words ending in `-es` prefer an existing `-e` stem
-        // (`lases` → `lase` /leɪzɪz/, `wises` → `wise` /waɪzɪz/) over an unrelated shorter stem
-        // (`las`, `wis`), while true `-es` plurals (`foxes`, `heroes`) still fall through below.
-        if let Some(stem) = clean.strip_suffix('s')
-            && !clean.ends_with("ss")
-            && let Some(mut segs) = self.lookup_stem(stem)
-        {
-            append_s(&mut segs);
-            return Some(segs);
-        }
-        if let Some(base) = clean.strip_suffix("es")
-            && base.len() >= 2
-            && let Some(mut segs) = self.lookup_stem(base)
-            && segs.last().is_some_and(|s| is_sibilant(&s.ipa) || is_vowel(&s.ipa))
-        {
-            append_s(&mut segs);
-            return Some(segs);
-        }
-        if let Some(base) = clean.strip_suffix("ied")
-            && base.len() >= 2
-            && let Some(mut segs) = self.lookup_stem(&format!("{base}y"))
-        {
-            append_ed(&mut segs);
-            return Some(segs);
-        }
-        if let Some(base) = clean.strip_suffix("ed")
-            && base.len() >= 2
-        {
-            let e_stem = format!("{base}e");
-            if is_heteronym(base) || is_heteronym(&e_stem) {
-                return None;
-            }
-            let b = base.as_bytes();
-            let last = b[b.len() - 1];
-            let doubled = b.len() >= 3 && last == b[b.len() - 2] && is_ascii_consonant(last);
-            // CVC stems ("caped" -> "cape") try silent-e first; VVC stems ("suited" -> "suit") try base first.
-            let silent_e_first = is_ascii_vowel(b[b.len() - 2])
-                && is_ascii_consonant(last)
-                && !matches!(last, b'w' | b'x' | b'y')
-                && (b.len() < 3 || !is_ascii_vowel(b[b.len() - 3]));
-            let stem_segs = if doubled {
-                // Stems naturally end in -ll/-ss/-ff/-zz ("call", "pass", "buzz"), so try base first there;
-                // fall back to `{base}e` last for silent-e stems like `mousse` ("moussed").
-                if matches!(last, b'l' | b's' | b'f' | b'z') {
-                    self.lookup_stem(base)
-                        .or_else(|| self.lookup_stem(&base[..base.len() - 1]))
-                        .or_else(|| self.lookup_stem(&e_stem))
-                } else {
-                    self.lookup_stem(&base[..base.len() - 1])
-                        .or_else(|| self.lookup_stem(base))
-                        .or_else(|| self.lookup_stem(&e_stem))
-                }
-            } else if silent_e_first {
-                // Stressed CVC stems double before `-ed` ("hopped"), so an undoubled CVC word
-                // without `{base}e` in CMUdict only falls back to `base` when its last vowel is
-                // unstressed ("combated" -> "combat"); stressed bare hits like `pris` /pɹɪs/
-                // for "prised" are unrelated words and fall through to rules.
-                self.lookup_stem(&e_stem).or_else(|| {
-                    let segs = self.lookup_stem(base)?;
-                    let last_v = segs.iter().rev().find(|s| is_vowel(&s.ipa))?;
-                    (last_v.stress == Some(0)).then_some(segs)
-                })
-            } else {
-                // Non-CVC `-ed`: if both `base` and `base + "e"` are in CMUdict and disagree
-                // (`sein` /saɪn/ vs `seine` /seɪn/ for `seined`), fall back to rules instead of guessing.
-                match (self.lookup_stem(base), self.lookup_stem(&e_stem)) {
-                    (Some(a), Some(b)) if a != b => None,
-                    (Some(a), _) | (None, Some(a)) => Some(a),
-                    (None, None) => None,
-                }
-            };
-            if let Some(mut segs) = stem_segs {
-                append_ed(&mut segs);
-                return Some(segs);
-            }
-        }
-        None
-    }
-}
-
-fn is_ascii_vowel(b: u8) -> bool {
-    matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'y')
-}
-
-fn is_ascii_consonant(b: u8) -> bool {
-    b.is_ascii_lowercase() && !is_ascii_vowel(b)
 }
 
 fn is_sibilant(ipa: &str) -> bool {
@@ -367,7 +248,7 @@ fn push_seg(segs: &mut Vec<Segment>, ipa: &str) {
     segs.push(Segment { ipa: ipa.to_string(), stress: Some(0), ..Default::default() });
 }
 
-/// Appends the English `-s`/`'s` voicing allomorph: /ɪz/ after sibilants, /s/ after voiceless
+/// Appends the English `'s`/`s'` voicing allomorph: /ɪz/ after sibilants, /s/ after voiceless
 /// obstruents, /z/ otherwise.
 fn append_s(segs: &mut Vec<Segment>) {
     match segs.last().map(|s| s.ipa.as_str()) {
@@ -377,20 +258,6 @@ fn append_s(segs: &mut Vec<Segment>) {
         }
         Some("p" | "t" | "k" | "f" | "θ") => push_seg(segs, "s"),
         Some(_) => push_seg(segs, "z"),
-        None => {}
-    }
-}
-
-/// Appends the English `-ed` voicing allomorph: /ɪd/ after /t d/, /t/ after voiceless
-/// obstruents, /d/ otherwise.
-fn append_ed(segs: &mut Vec<Segment>) {
-    match segs.last().map(|s| s.ipa.as_str()) {
-        Some("t" | "d") => {
-            push_seg(segs, "ɪ");
-            push_seg(segs, "d");
-        }
-        Some("p" | "k" | "f" | "θ" | "s" | "ʃ" | "tʃ") => push_seg(segs, "t"),
-        Some(_) => push_seg(segs, "d"),
         None => {}
     }
 }

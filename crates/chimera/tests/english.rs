@@ -102,50 +102,35 @@ fn speech_aspiration_follows_english_word_and_syllable_onsets() {
 }
 
 #[test]
-fn inflected_dictionary_stems_do_not_fall_back_to_rules() {
+fn possessive_dictionary_stems_do_not_fall_back_to_rules() {
     let g = g2p();
-    // Possessives and plurals missing from CMUdict previously fell through to letter_to_sound
-    // ("silicon's" → saɪlaɪkɑns, "memory's" → mɛmɔɹaɪs).
+    // Possessives missing from CMUdict previously fell through to letter_to_sound
+    // ("silicon's" → saɪlaɪkɑns, "memory's" → mɛmɔɹaɪs, "womens'" → woʊmɛns).
     assert_eq!(ipa(&g.word("silicon's", false)), "sɪləkənz");
     assert_eq!(ipa(&g.word("memory's", false)), "mɛmɚiz");
-    assert_eq!(ipa(&g.word("silicons", false)), "sɪləkənz");
 
-    // -es prefers the -e stem when both `base` and `base + "e"` exist in CMUdict
-    // (`lases` → `lase`, not `las`; `wises` → `wise`, not `wis`)
-    assert_eq!(ipa(&g.word("lases", false)), "leɪzɪz");
-    assert_eq!(ipa(&g.word("wises", false)), "waɪzɪz");
-
-    // All three -s/'s voicing allomorphs (/ɪz/, /s/, /z/) and -ies
+    // All three 's / s' voicing allomorphs (/ɪz/, /s/, /z/)
     assert_eq!(ipa(&g.word("quartz's", false)), "kwɔɹtsɪz");
     assert_eq!(ipa(&g.word("cobalt's", false)), "koʊbɔlts");
-    assert_eq!(ipa(&g.word("soliloquies", false)), "səlɪləkwiz");
+    assert_eq!(ipa(&g.word("womens'", false)), "wɪmənz");
+    assert_eq!(ipa(&g.word("silicons'", false)), "sɪləkənz");
 
-    // All three -ed voicing allomorphs (/t/, /d/, /ɪd/), unambiguous silent-e (`lased`, `doted`, `nuked`),
-    // doubled consonant, and hyphenated compounds
-    assert_eq!(ipa(&g.word("lased", false)), "leɪzd");
-    assert_eq!(ipa(&g.word("doted", false)), "doʊtɪd");
-    assert_eq!(ipa(&g.word("nuked", false)), "nukt");
-    assert_eq!(ipa(&g.word("glitched", false)), "glɪtʃt");
-    assert_eq!(ipa(&g.word("spammed", false)), "spæmd");
-    assert_eq!(ipa(&g.word("blogged", false)), "blɔgd");
-    assert_eq!(ipa(&g.word("cobaltted", false)), "koʊbɔltɪd");
-    assert_eq!(ipa(&g.word("moussed", false)), "must");
-    assert_eq!(ipa(&g.word("combated", false)), "kɑmbætɪd");
-    assert_eq!(ipa(&g.word("silicon-born's", false)), "sɪləkənbɔɹnz");
-    assert_eq!(ipa(&g.word("cul-de-sac's", false)), "kʌldɪsæks");
-    assert_eq!(ipa(&g.word("cul-de-sacs", false)), "kʌldɪsæks");
+    // Hyphenated compounds split first so exact dictionary parts (`grandmother's`, `safes`)
+    // win, while OOV possessive parts still recover their stem (`born-silicon's`, `sub-womens'`).
+    assert_eq!(ipa(&g.word("great-grandmother's", false)), "gɹeɪtgɹændmʌðɚz");
+    assert_eq!(ipa(&g.word("fail-safes", false)), "feɪlseɪfs");
+    assert_eq!(ipa(&g.word("born-silicon's", false)), "bɔɹnsɪləkənz");
+    assert_eq!(ipa(&g.word("sub-womens'", false)), "sʌbwɪmənz");
 
-    // Stressed CVC stem (`pris` /pɹɪs/) is not hijacked for an undoubled `-ed` word whose
-    // silent-e stem (`prise`) is missing from CMUdict: `prised` keeps rule fallback `/pɹaɪsd/`.
+    // Non-possessive words stay on `main`'s dictionary/rule behavior (regressions from broader
+    // `-s`/`-ed` stripping reviews).
+    assert_eq!(ipa(&g.word("hayseed", false)), "heɪsid");
+    assert_eq!(ipa(&g.word("bargees", false)), "bɑɹdʒiz");
+    assert_eq!(ipa(&g.word("'bargees'", false)), "bɑɹdʒiz");
     assert_eq!(ipa(&g.word("prised", false)), "pɹaɪsd");
-
-    // Ambiguous non-CVC bare vs silent-e stems (`sein` /saɪn/ vs `seine` /seɪn/) and known
-    // heteronym stems (`tear`, `consort`) fall back to rules just as `main` does, while
-    // `womens'` improves from /woʊmɛns/ to /wɪmənz/.
     assert_eq!(ipa(&g.word("seined", false)), "seɪnd");
     assert_eq!(ipa(&g.word("teared", false)), "tiɹd");
     assert_eq!(ipa(&g.word("consorts", false)), "kɑnsɔɹts");
-    assert_eq!(ipa(&g.word("womens'", false)), "wɪmənz");
 
     // Without a loaded dictionary, rule fallback stays unchanged
     assert_eq!(ipa(&EnglishG2P::new().word("silicon's", false)), "saɪlaɪkɑns");
