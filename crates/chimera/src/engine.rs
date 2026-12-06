@@ -216,6 +216,11 @@ impl Engine {
         off
     }
 
+    /// The vibrato depth (cents) of sung notes already scheduled, the sounding one included.
+    pub fn set_sung_vibrato(&mut self, cents: f64) {
+        self.voice.score.set_vibrato(cents);
+    }
+
     pub fn stop_speech(&mut self) {
         self.voice.cancel_score();
     }

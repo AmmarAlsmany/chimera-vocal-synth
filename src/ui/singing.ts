@@ -133,6 +133,7 @@ export const useSing = create<SingState>((set, get) => ({
   setVibrato: (cents) => {
     set({ vibrato: cents });
     if (inPlugin) setParam("vibrato", cents);
+    else engine.setSungVibrato(cents);
   },
   setTune: (id) => {
     const words = TUNES.find((t) => t.id === id)?.lyrics;
