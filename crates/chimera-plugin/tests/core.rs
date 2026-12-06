@@ -374,6 +374,33 @@ fn play_mode_breathes_the_posture_at_the_keys_pitch() {
 }
 
 #[test]
+fn the_vibrato_parameter_reaches_a_held_sung_note() {
+    let shared = Shared::default();
+    let mut c = core(&shared);
+    let second = FS as usize;
+    let mut spread = |depth: f32, events: &[(usize, Event)]| {
+        let p = VoiceParams { vibrato: depth, ..params() };
+        run_with(&mut c, &shared, &p, events, second, |_| 256);
+        let out = run_with(&mut c, &shared, &p, &[], second, |_| 256);
+        let hz: Vec<f64> = out
+            .windows(1536)
+            .step_by(441)
+            .map(|w| {
+                let frame: Vec<f64> = w.iter().map(|&x| x as f64).collect();
+                chimera::analysis::pitch::yin_pitch(&frame, FS, Default::default()).f0
+            })
+            .collect();
+        let voiced: Vec<f64> = hz.iter().copied().filter(|&f| f > 0.0).collect();
+        assert!(voiced.len() * 10 >= hz.len() * 9, "only {} of {} frames voiced", voiced.len(), hz.len());
+        let (lo, hi) = voiced.iter().fold((f64::MAX, 0f64), |(l, h), &f| (l.min(f), h.max(f)));
+        1200.0 * (hi / lo).log2()
+    };
+    let straight = spread(0.0, &[(0, on(57))]);
+    let wavering = spread(100.0, &[]);
+    assert!(straight.is_finite() && wavering.is_finite() && wavering > straight + 80.0, "spread {straight:.0} cents, then {wavering:.0}");
+}
+
+#[test]
 fn a_restored_project_comes_back() {
     let shared = Shared::default();
     let settings = Settings {

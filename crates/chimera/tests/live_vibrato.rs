@@ -16,8 +16,13 @@ fn pitch_spread(e: &mut Engine) -> f64 {
             chimera::analysis::pitch::yin_pitch(&frame, 48000.0, Default::default()).f0
         })
         .collect();
-    let (lo, hi) = hz.iter().fold((f64::MAX, 0f64), |(l, h), &f| (l.min(f), h.max(f)));
-    1200.0 * (hi / lo).log2()
+    // an unvoiced frame reads as 0 Hz, which would make the spread infinite
+    let voiced: Vec<f64> = hz.iter().copied().filter(|&f| f > 0.0).collect();
+    assert!(voiced.len() * 10 >= hz.len() * 9, "only {} of {} frames voiced", voiced.len(), hz.len());
+    let (lo, hi) = voiced.iter().fold((f64::MAX, 0f64), |(l, h), &f| (l.min(f), h.max(f)));
+    let cents = 1200.0 * (hi / lo).log2();
+    assert!(cents.is_finite(), "spread {cents}");
+    cents
 }
 
 #[test]
