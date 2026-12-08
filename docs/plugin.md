@@ -232,13 +232,15 @@ Host parameters (automatable; IDs are permanent once released):
   `tongue_root` (`root`, −1.0..1.0 cm, default 0.0), `tip_curl` (`ttCurl`, 0..100 %, default 0 %),
   `labiodental` (0..100 %, default 0 %), `lateral` (0..100 %, default 0 %),
   `soft_palate` (`velum`, −0.25..1.4 cm2, default −0.15; the encoder shows `"Shut"` at or below 0,
-  the face readout shows `"Shut"` at or below 0.02 cm², and DAW text shows `"-0.15 cm2"` while also
-  parsing `"Shut"` back to −0.15), `larynx` (−1.6..1.6 cm, default 0.0), `false_folds`
-  (`ventricular`, 0..100 %, default 0 %). Play's encoders, 2D handles and host automation share these
-  full `ARTIC_SPECS` ranges so every place of articulation (including alveolar `/s/`, postalveolar
-  `/ʃ/`, dental `/θ/`, labiodental `/f/`, velar `/x/` and lateral `/ɬ/` fricatives) is reachable
-  without jumps. Sample-accurate automation is enabled (`SAMPLE_ACCURATE_AUTOMATION = true`) so
-  mid-block parameter lanes render independently of host block size.
+  the face readout shows `"Shut"` at or below 0.02 cm², the 2D handle drags 0..1.4 cm², and DAW text
+  shows `"-0.15 cm2"` while also parsing `"Shut"` back to −0.15), `larynx` (−1.6..1.6 cm, default
+  0.0), `false_folds` (`ventricular`, 0..100 %, default 0 %). Play's encoders and host automation
+  share these full `ARTIC_SPECS` ranges (matching the 2D handles, except Soft Palate's 2D handle
+  which stops at 0) so every place of articulation (including alveolar `/s/`, postalveolar `/ʃ/`,
+  dental `/θ/`, labiodental `/f/`, velar `/x/` and lateral `/ɬ/` fricatives) is reachable without
+  jumps. Parameter automation is read once per host block (`SAMPLE_ACCURATE_AUTOMATION = false`,
+  matching the existing parameters: enabling nih-plug's flag double-offsets mid-block CLAP transport
+  positions in Beatbox).
 
 **Tongue tip auto-pin.** `tip_free` starts `true` so the default sound is unchanged and the tongue
 tip follows `rest_tip(jaw, tbX, tbY)` as the vowel map or tongue body moves. Automating or moving
@@ -265,9 +267,10 @@ silently rewrite Play's parameters or record DAW automation lanes.
 `rounding = 1 − lipWidth`, and `epilarynx` into `ring` only when `ring` was absent), fills every
 missing new parameter with its neutral default so loading an old project into a modified instance
 resets to neutral, clamps out-of-range articulator values to their parameter bounds, clears
-`Settings.artic`, and bumps `version` to 2. A partial state that omits `"settings"` resets `Settings`
-to default. (A v1 project saved while in Beatbox may have stored `beat_ready` in `Settings.artic`;
-those values migrate into Play's parameters while Beatbox itself continues to use `beat_ready(body)`.)
+`Settings.artic`, and bumps `version` to 2. Absent, non-object or unparseable `"settings"` resets
+`Settings` to default rather than retaining the previous project's lyrics, mode or tip pin. (A v1
+project saved while in Beatbox may have stored `beat_ready` in `Settings.artic`; those values
+migrate into Play's parameters while Beatbox itself continues to use `beat_ready(body)`.)
 
 Everything else lives in two `#[persist]` fields: `Settings` (lyrics, body, mode, `tip_free`,
 voiced, the Play-mode pitch `f0`, start syllable, speech, beat, and `version`) and `window` (the
@@ -317,9 +320,10 @@ one from before a restore (except the end of a gesture, which must still close).
 page check the revision and cancel on a restore, and `Bridge` closes any pre-restore open gestures
 when the revision changes. (Known upstream nih-plug limit: events already pushed into nih-plug's
 internal `output_parameter_events` queue before a host calls `state.load` without first running
-`process` or `params.flush` still drain on the next flush.) The page sends edits at once instead of
-coalescing them per frame, so none can wait out a restore. A short transaction lock, never on the
-audio thread, keeps a command's settings and its `Pending` change together against `initialize`.
+`process` or `params.flush` still drain on the next flush, which can overwrite the restored value
+and, for a tip parameter, re-pin `tip_free`.) The page sends edits at once instead of coalescing
+them per frame, so none can wait out a restore. A short transaction lock, never on the audio thread,
+keeps a command's settings and its `Pending` change together against `initialize`.
 
 **One owner for each value.** `mount()` awaits a `/state` snapshot and fills the stores before the
 first render, and in plugin mode `start()` sends nothing: replaying browser defaults would overwrite

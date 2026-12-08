@@ -183,7 +183,7 @@ async function poll(): Promise<void> {
   if (beat.playing !== !!beatRunning || beat.following !== !!beatFollowing || beat.hostBpm !== hostBpm) useStore.setState({ beat: { ...beat, playing: !!beatRunning, following: !!beatFollowing, hostBpm } });
   const liveTipFree = tipFreeNum !== 0;
   const curSt = useStore.getState();
-  if (liveTipFree !== curSt.tipFree) {
+  if (liveTipFree !== curSt.tipFree && !gestureOpen("tongue_tip_x") && !gestureOpen("tongue_tip_y")) {
     if (liveTipFree) {
       const tip = restTip(curSt.artic.jaw, curSt.artic.tbX, curSt.artic.tbY);
       useStore.setState({ tipFree: true, artic: { ...curSt.artic, ttX: tip.x, ttY: tip.y } });

@@ -1443,13 +1443,15 @@ impl Core {
         let params_changed = *params != self.params;
         let tip_moved = params.tongue_tip_x != self.params.tongue_tip_x || params.tongue_tip_y != self.params.tongue_tip_y;
         self.params = *params;
-        self.intake(shared);
+        // Read `tip_pinned` before `intake` so a mode switch into Play in the same block snaps
+        // directly to the new tip state rather than snapping to the previous one.
         if tip_moved && !shared.callbacks_drive_tip.load(Ordering::Relaxed) {
             shared.tip_pinned.store(true, Ordering::Release);
         }
         let tip_free = !shared.tip_pinned.load(Ordering::Acquire);
         let tip_free_changed = tip_free != self.tip_free;
         self.tip_free = tip_free;
+        self.intake(shared);
         if params_changed || tip_free_changed {
             self.apply_params();
         }

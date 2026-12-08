@@ -363,12 +363,13 @@ pub fn migrate_state(state: &mut PluginState) {
                 }
             }
         }
-        None if !state.fields.contains_key("settings") => {
+        _ => {
+            // Absent, non-object, or unparseable `settings` resets `Settings` to default rather
+            // than letting a partial load retain the previous project's lyrics, mode or tip pin.
             if let Ok(json) = serde_json::to_string(&Settings::default()) {
                 state.fields.insert("settings".to_string(), json);
             }
         }
-        _ => {}
     }
     // Ensure every new articulator parameter is present (so nih-plug resets omitted params to
     // neutral) and clamp finite out-of-range values to each parameter's range.
@@ -431,7 +432,7 @@ impl Plugin for Chimera {
         AudioIOLayout { main_input_channels: None, main_output_channels: NonZeroU32::new(1), ..AudioIOLayout::const_default() },
     ];
     const MIDI_INPUT: MidiConfig = MidiConfig::MidiCCs;
-    const SAMPLE_ACCURATE_AUTOMATION: bool = true;
+    const SAMPLE_ACCURATE_AUTOMATION: bool = false;
 
     type SysExMessage = ();
     type BackgroundTask = ();
