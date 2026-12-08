@@ -90,8 +90,9 @@ const NO_SEEK: u64 = 0xBFF0_0000_0000_0000;
 fn main() {
     let port = std::env::args().nth(1).unwrap_or_else(|| "8549".into());
     let fs = 44100.0;
-    let params = Arc::new(ChimeraParams::default());
     let shared = Arc::new(Shared::default());
+    shared.callbacks_drive_tip.store(true, Ordering::Relaxed);
+    let params = Arc::new(ChimeraParams::with_tip_pinned(shared.tip_pinned.clone()));
     // the parameters' defaults, as a host would report them
     // SAFETY: `params` outlives the map
     let param_map: HashMap<String, ParamPtr> = params.param_map().into_iter().map(|(id, p, _)| (id, p)).collect();
@@ -140,21 +141,19 @@ fn main() {
                         }
                     }
                     migrate_state(&mut state);
-                    let restored_list: Vec<(String, f32)> = {
+                    {
                         let mut vals = values.lock().unwrap();
                         for (id, v) in &state.params {
                             if let ParamValue::F32(x) = v {
                                 vals.insert(id.clone(), *x);
                             }
                         }
-                        vals.iter().map(|(k, v)| (k.clone(), *v)).collect()
-                    };
+                    }
                     if let Some(migrated) = state.fields.get("settings").and_then(|j| serde_json::from_str::<Settings>(j).ok()) {
                         params.settings.set(migrated);
                     }
                     let voice = voice_params(&values.lock().unwrap());
                     if let Some(rebuilt) = rebuild(&params, &shared, voice, fs) {
-                        *shared.restored_params.lock().unwrap() = restored_list;
                         core = rebuilt;
                     }
                 }

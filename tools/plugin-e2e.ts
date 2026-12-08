@@ -241,6 +241,10 @@ try {
   const jaw = page.getByRole("slider", { name: "Jaw" });
   await until("host automation moves the Jaw encoder", async () => (await jaw.getAttribute("aria-valuetext")) === "2.0 cm");
   await until("and opens the engine's jaw", async () => ((await tele())?.artic[0] ?? 0) > 1.8);
+  await jaw.focus();
+  await page.keyboard.press("End");
+  await until("Jaw encoder moves the jaw host parameter to full bound 2.6", async () => Math.abs((await params()).jaw - 2.6) < 0.02);
+  await host("param", "jaw=0.6");
   // Tongue tab includes the new Lateral knob, wired both ways
   await page.getByRole("button", { name: "Tongue", exact: true }).click();
   const lateral = page.getByRole("slider", { name: "Lateral" });
@@ -276,12 +280,14 @@ try {
     const g = await (await host("gestures")).text();
     return g.includes("end tongue_x") && g.includes("end tongue_y");
   });
-  // Throat → Twang shares the `ring` host parameter with Sing's Ring
+  // Throat → Twang shares the `ring` host parameter with Sing's Ring (both ways)
   await page.getByRole("button", { name: "Throat", exact: true }).click();
   await host("param", "ring=0.75");
   const twang = page.getByRole("slider", { name: "Twang" });
   await until("host ring parameter moves Play's Twang encoder", async () => (await twang.getAttribute("aria-valuetext")) === "75 %");
-  await host("param", "ring=0");
+  await twang.focus();
+  await page.keyboard.press("Home");
+  await until("Play's Twang encoder moves the host ring parameter", async () => Math.abs((await params()).ring) < 0.02);
 
   // the 3D face is a chunk of its own, over the same protocol
   await page.getByRole("checkbox", { name: "3D" }).click().catch(() => page.getByText("3D", { exact: true }).click());

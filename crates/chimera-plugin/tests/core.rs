@@ -486,18 +486,16 @@ fn a_command_from_before_a_restore_is_dropped() {
     bridge.command(&format!(r#"{{"rev":{rev},"type":"param","id":"fry","value":0.5}}"#));
     assert_eq!(*log.0.lock().unwrap(), ["begin fry", "set fry"]);
 
-    // Restore: snapshot restored params (`fry` = 0.0) and bump revision
-    *shared.restored_params.lock().unwrap() = vec![("fry".into(), 0.0)];
+    // Restore bumps revision: stale edits are dropped and open gestures close without replaying values
     shared.restart(FS);
     bridge.command(&format!(r#"{{"rev":{rev},"type":"lyrics","text":"stale"}}"#));
     assert_eq!(lyrics(), "current", "a stale edit must not touch the restored project");
-    // Flushing the pre-restore gesture re-asserted the restored value and ended the gesture
-    assert_eq!(*log.0.lock().unwrap(), ["begin fry", "set fry", "set fry", "end fry"]);
+    assert_eq!(*log.0.lock().unwrap(), ["begin fry", "set fry", "end fry"]);
     bridge.command(&format!(r#"{{"rev":{rev},"type":"param","id":"fry","value":0.9}}"#));
-    assert_eq!(log.0.lock().unwrap().len(), 4, "nor move a restored parameter");
+    assert_eq!(log.0.lock().unwrap().len(), 3, "nor move a restored parameter");
     // A late paramEnd from the page is now a clean no-op (no double end)
     bridge.command(&format!(r#"{{"rev":{rev},"type":"paramEnd","id":"fry"}}"#));
-    assert_eq!(log.0.lock().unwrap().len(), 4);
+    assert_eq!(log.0.lock().unwrap().len(), 3);
     // a command without a revision doesn't parse, so can't slip past this
     bridge.command(r#"{"type":"lyrics","text":"no revision"}"#);
     assert_eq!(lyrics(), "current");
@@ -1625,16 +1623,37 @@ fn v1_project_migrates_posture_to_host_parameters_and_empty_loads_at_neutral() {
     migrate_state(&mut no_ring);
     assert!((f32_param(&no_ring, "ring") - 0.65).abs() < 1e-6);
 
-    // 4. A v2 project keeps its saved parameter values untouched
+    // 4. A v2 project keeps its saved parameter values untouched, clamps out-of-range values, and clears stray artic
     let mut v2 = PluginState {
         version: "0.2.1".into(),
-        params: BTreeMap::from([("jaw".into(), ParamValue::F32(1.9)), ("rounding".into(), ParamValue::F32(0.1))]),
+        params: BTreeMap::from([("jaw".into(), ParamValue::F32(99.0)), ("rounding".into(), ParamValue::F32(0.1))]),
         fields: BTreeMap::from([("settings".into(), format!(r#"{{"version":{SETTINGS_VERSION},"artic":{{"jaw":0.2}}}}"#))]),
     };
     migrate_state(&mut v2);
-    assert!((f32_param(&v2, "jaw") - 1.9).abs() < 1e-6);
+    assert!((f32_param(&v2, "jaw") - 2.6).abs() < 1e-6, "out-of-range v2 jaw clamped to 2.6");
     assert!((f32_param(&v2, "rounding") - 0.1).abs() < 1e-6);
     assert!((f32_param(&v2, "lips_open") - NEUTRAL.lip_ap as f32).abs() < 1e-6);
+
+    // 5. Malformed v1 `artic` entries (e.g. `"jaw": null`) do not discard sibling fields or valid entries
+    let mut malformed = PluginState {
+        version: "0.2.1".into(),
+        params: BTreeMap::new(),
+        fields: BTreeMap::from([("settings".into(), r#"{"version":1,"lyrics":"keep me","artic":{"jaw":null,"velum":0.9,"lipWidth":"bad"}}"#.into())]),
+    };
+    migrate_state(&mut malformed);
+    let kept: Settings = serde_json::from_str(&malformed.fields["settings"]).unwrap();
+    assert_eq!(kept.lyrics, "keep me");
+    assert_eq!(kept.version, SETTINGS_VERSION);
+    assert!(kept.artic.is_empty());
+    assert!((f32_param(&malformed, "jaw") - NEUTRAL.jaw as f32).abs() < 1e-6);
+    assert!((f32_param(&malformed, "soft_palate") - 0.9).abs() < 1e-6);
+
+    // 6. Partial state omitting `"settings"` inserts default Settings so prior tip_free doesn't linger
+    let mut no_settings = PluginState { version: "0.2.1".into(), params: BTreeMap::new(), fields: BTreeMap::new() };
+    migrate_state(&mut no_settings);
+    let def_settings: Settings = serde_json::from_str(&no_settings.fields["settings"]).unwrap();
+    assert!(def_settings.tip_free);
+    assert_eq!(def_settings.version, SETTINGS_VERSION);
 }
 
 #[test]
@@ -1651,8 +1670,9 @@ fn ring_and_twang_share_one_source_of_truth_and_never_clobber_each_other() {
         }
     }
 
-    let cp = Arc::new(ChimeraParams::default());
     let shared = Arc::new(Shared::default());
+    shared.callbacks_drive_tip.store(true, Ordering::Relaxed);
+    let cp = Arc::new(ChimeraParams::with_tip_pinned(shared.tip_pinned.clone()));
     let mut c = chimera_plugin::rebuild(&cp, &shared, cp.voice(), FS).unwrap();
     let bridge = Bridge::new(cp.clone(), shared.clone(), Box::new(Host));
     let rev = shared.revision.load(Ordering::Relaxed);
@@ -2260,10 +2280,10 @@ fn clap_abi_rejects_non_finite_text_preserves_v1_poses_and_persists_tip_pin() {
 }
 
 /// Found by review: when a project restores while a UI parameter gesture is open, `Bridge` must
-/// re-assert the restored parameter value and close the stale gesture rather than letting an
-/// earlier edit win or stay open.
+/// close the stale gesture without replaying stale values (which would overwrite newer DAW
+/// automation or re-pin `tipFree`).
 #[test]
-fn stale_open_gesture_reasserts_restored_value_and_closes_on_restore() {
+fn stale_open_gesture_closes_without_replaying_values_on_restore() {
     use chimera_plugin::bridge::{Bridge, ParamHost};
     use std::sync::{Arc, Mutex};
 
@@ -2284,8 +2304,9 @@ fn stale_open_gesture_reasserts_restored_value_and_closes_on_restore() {
     }
 
     let log = Arc::new(Mutex::new(Vec::new()));
-    let cp = Arc::new(ChimeraParams::default());
     let shared = Arc::new(Shared::default());
+    shared.callbacks_drive_tip.store(true, Ordering::Relaxed);
+    let cp = Arc::new(ChimeraParams::with_tip_pinned(shared.tip_pinned.clone()));
     let _core = chimera_plugin::rebuild(&cp, &shared, cp.voice(), FS).unwrap();
     let bridge = Bridge::new(cp.clone(), shared.clone(), Box::new(RecordingHost(log.clone())));
     let rev = shared.revision.load(Ordering::Relaxed);
@@ -2295,16 +2316,319 @@ fn stale_open_gesture_reasserts_restored_value_and_closes_on_restore() {
     assert_eq!(*log.lock().unwrap(), ["begin jaw", "set jaw=2.10"]);
     log.lock().unwrap().clear();
 
-    // Project restores (bumps revision, snapshots restored jaw = 0.60)
+    // Project restores (bumps revision)
     let _core2 = chimera_plugin::rebuild(&cp, &shared, cp.voice(), FS).unwrap();
 
-    // A stale param move from the pre-restore drag is dropped, and the stale open gesture
-    // re-asserts restored jaw=0.60 and closes
+    // A stale param move from the pre-restore drag is dropped, and the stale open gesture closes
+    // with `end jaw` only (never replaying a `set` that could overwrite newer DAW automation)
     bridge.command(&format!(r#"{{"rev":{rev},"type":"param","id":"jaw","value":2.4}}"#));
-    assert_eq!(*log.lock().unwrap(), ["set jaw=0.60", "end jaw"]);
+    assert_eq!(*log.lock().unwrap(), ["end jaw"]);
 
     // A late paramEnd from the old drag is a no-op (no double-end)
     log.lock().unwrap().clear();
     bridge.command(&format!(r#"{{"rev":{rev},"type":"paramEnd","id":"jaw"}}"#));
     assert!(log.lock().unwrap().is_empty());
+}
+
+/// Found by review: save (`PersistedSettings`), audio rendering (`Core`) and `/poll` share one
+/// atomic `tip_pinned` flag so vowel-map frees and host tip automation always resolve in the same
+/// causal order.
+#[test]
+fn tip_free_atomic_orders_vowel_map_free_and_host_tip_automation() {
+    use chimera_plugin::bridge::{Bridge, ParamHost};
+    use nih_plug::params::persist::PersistentField;
+    use std::sync::Arc;
+
+    struct NullHost;
+    impl ParamHost for NullHost {
+        fn begin(&self, _: &str) {}
+        fn set(&self, _: &str, _: f32) {}
+        fn end(&self, _: &str) {}
+        fn values(&self) -> Vec<(String, f32)> {
+            Vec::new()
+        }
+    }
+
+    let shared = Arc::new(Shared::default());
+    shared.callbacks_drive_tip.store(true, Ordering::Relaxed);
+    let cp = Arc::new(ChimeraParams::with_tip_pinned(shared.tip_pinned.clone()));
+    cp.settings.write().unwrap().mode = Mode::Play;
+    let mut c = chimera_plugin::rebuild(&cp, &shared, cp.voice(), FS).unwrap();
+    let bridge = Bridge::new(cp.clone(), shared.clone(), Box::new(NullHost));
+    let rev = shared.revision.load(Ordering::Relaxed);
+
+    // Ordering A: UI vowel-map free FIRST, then host tip change BEFORE next `begin_block` ->
+    // both Core and saved Settings must agree that tip is pinned (`tip_free == false`).
+    bridge.command(&format!(r#"{{"rev":{rev},"type":"artic","values":{{}},"tipFree":true}}"#));
+    shared.tip_pinned.store(true, Ordering::Release); // simulates nih-plug tip callback
+    let p_pinned = VoiceParams { tongue_tip_y: 8.8, ..params() };
+    run_with(&mut c, &shared, &p_pinned, &[], 256, |_| 256);
+    assert!(!c.engine().voice().artic.tip_free, "Core must see pinned tip when host event came after UI free");
+    assert!(!cp.settings.map(|s| s.tip_free), "saved Settings must agree with Core");
+
+    // Ordering B: host tip change FIRST, then UI vowel-map free BEFORE next `begin_block` ->
+    // both Core and saved Settings must agree that tip is free (`tip_free == true`).
+    shared.tip_pinned.store(true, Ordering::Release);
+    bridge.command(&format!(r#"{{"rev":{rev},"type":"artic","values":{{}},"tipFree":true}}"#));
+    let p_moved_then_freed = VoiceParams { tongue_tip_y: 8.2, ..params() };
+    run_with(&mut c, &shared, &p_moved_then_freed, &[], 256, |_| 256);
+    assert!(c.engine().voice().artic.tip_free, "Core must see free tip when UI free came after host event");
+    assert!(cp.settings.map(|s| s.tip_free), "saved Settings must agree with Core");
+}
+
+/// Found by review: mid-block parameter automation through the real exported CLAP ABI must render
+/// identically regardless of host block boundaries (`SAMPLE_ACCURATE_AUTOMATION = true`).
+#[test]
+fn clap_abi_sample_accurate_automation_is_block_size_independent() {
+    use nih_plug::wrapper::clap::{CLAP_PLUGIN_FACTORY_ID, CLAP_VERSION, clap_host, clap_plugin, clap_plugin_factory};
+    use std::ffi::{CStr, CString, c_char, c_void};
+    use std::ptr;
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct ClapParamInfo {
+        id: u32,
+        flags: u32,
+        cookie: *mut c_void,
+        name: [c_char; 256],
+        module: [c_char; 1024],
+        min_value: f64,
+        max_value: f64,
+        default_value: f64,
+    }
+    #[repr(C)]
+    struct ClapEventHeader {
+        size: u32,
+        time: u32,
+        space_id: u16,
+        type_: u16,
+        flags: u32,
+    }
+    #[repr(C)]
+    struct ClapEventNote {
+        header: ClapEventHeader,
+        note_id: i32,
+        port_index: i16,
+        channel: i16,
+        key: i16,
+        velocity: f64,
+    }
+    #[repr(C)]
+    struct ClapEventParamValue {
+        header: ClapEventHeader,
+        param_id: u32,
+        cookie: *mut c_void,
+        note_id: i32,
+        port_index: i16,
+        channel: i16,
+        key: i16,
+        value: f64,
+    }
+    #[repr(C)]
+    struct ClapInputEvents {
+        ctx: *mut c_void,
+        size: Option<unsafe extern "C" fn(*const ClapInputEvents) -> u32>,
+        get: Option<unsafe extern "C" fn(*const ClapInputEvents, u32) -> *const ClapEventHeader>,
+    }
+    #[repr(C)]
+    struct ClapOutputEvents {
+        ctx: *mut c_void,
+        try_push: Option<unsafe extern "C" fn(*const ClapOutputEvents, *const ClapEventHeader) -> bool>,
+    }
+    #[repr(C)]
+    struct ClapAudioBuffer {
+        data32: *mut *mut f32,
+        data64: *mut *mut f64,
+        channel_count: u32,
+        latency: u32,
+        constant_mask: u64,
+    }
+    #[repr(C)]
+    struct ClapProcess {
+        steady_time: i64,
+        frames_count: u32,
+        transport: *const c_void,
+        audio_inputs: *const ClapAudioBuffer,
+        audio_outputs: *mut ClapAudioBuffer,
+        audio_inputs_count: u32,
+        audio_outputs_count: u32,
+        in_events: *const ClapInputEvents,
+        out_events: *const ClapOutputEvents,
+    }
+    #[repr(C)]
+    struct ClapPluginParams {
+        count: Option<unsafe extern "C" fn(*const clap_plugin) -> u32>,
+        get_info: Option<unsafe extern "C" fn(*const clap_plugin, u32, *mut ClapParamInfo) -> bool>,
+        get_value: Option<unsafe extern "C" fn(*const clap_plugin, u32, *mut f64) -> bool>,
+        value_to_text: Option<unsafe extern "C" fn(*const clap_plugin, u32, f64, *mut c_char, u32) -> bool>,
+        text_to_value: Option<unsafe extern "C" fn(*const clap_plugin, u32, *const c_char, *mut f64) -> bool>,
+        flush: Option<unsafe extern "C" fn(*const clap_plugin, *const ClapInputEvents, *const ClapOutputEvents)>,
+    }
+    #[repr(C)]
+    struct ClapIStream {
+        ctx: *mut c_void,
+        read: Option<unsafe extern "C" fn(*const ClapIStream, *mut c_void, u64) -> i64>,
+    }
+    #[repr(C)]
+    struct ClapPluginState {
+        save: Option<unsafe extern "C" fn(*const clap_plugin, *const c_void) -> bool>,
+        load: Option<unsafe extern "C" fn(*const clap_plugin, *const ClapIStream) -> bool>,
+    }
+
+    enum Ev {
+        Note(ClapEventNote),
+        Param(ClapEventParamValue),
+    }
+    unsafe extern "C" fn host_get_ext(_: *const clap_host, _: *const c_char) -> *const c_void {
+        ptr::null()
+    }
+    unsafe extern "C" fn host_noop(_: *const clap_host) {}
+    unsafe extern "C" fn ev_size(list: *const ClapInputEvents) -> u32 {
+        unsafe { (&*(list.read().ctx as *const Vec<Ev>)).len() as u32 }
+    }
+    unsafe extern "C" fn ev_get(list: *const ClapInputEvents, idx: u32) -> *const ClapEventHeader {
+        let v = unsafe { &*(list.read().ctx as *const Vec<Ev>) };
+        match &v[idx as usize] {
+            Ev::Note(n) => &n.header,
+            Ev::Param(p) => &p.header,
+        }
+    }
+    unsafe extern "C" fn out_push(_: *const ClapOutputEvents, _: *const ClapEventHeader) -> bool {
+        true
+    }
+    unsafe extern "C" fn stream_read(s: *const ClapIStream, buf: *mut c_void, size: u64) -> i64 {
+        let (data, pos) = unsafe { &mut *(s.read().ctx as *mut (&[u8], usize)) };
+        let n = (data.len() - *pos).min(size as usize);
+        if n > 0 {
+            unsafe { ptr::copy_nonoverlapping(data.as_ptr().add(*pos), buf as *mut u8, n) };
+            *pos += n;
+        }
+        n as i64
+    }
+
+    let render_blocks = |blocks: &[usize]| -> Vec<f32> {
+        let host = clap_host {
+            clap_version: CLAP_VERSION,
+            host_data: ptr::null_mut(),
+            name: c"test".as_ptr(),
+            vendor: c"test".as_ptr(),
+            url: c"https://example.invalid".as_ptr(),
+            version: c"1.0".as_ptr(),
+            get_extension: Some(host_get_ext),
+            request_restart: Some(host_noop),
+            request_process: Some(host_noop),
+            request_callback: Some(host_noop),
+        };
+        let mut out_all = Vec::new();
+        unsafe {
+            let factory = (chimera_plugin::clap_entry.get_factory.unwrap())(CLAP_PLUGIN_FACTORY_ID.as_ptr()) as *const clap_plugin_factory;
+            let id = CString::new("com.github.jamesondh.chimera").unwrap();
+            let plugin = ((*factory).create_plugin.unwrap())(factory, &host, id.as_ptr());
+            assert!(((*plugin).init.unwrap())(plugin));
+            let get_ext = (*plugin).get_extension.unwrap();
+            let params = get_ext(plugin, c"clap.params".as_ptr()) as *const ClapPluginParams;
+            let state = get_ext(plugin, c"clap.state".as_ptr()) as *const ClapPluginState;
+
+            // Put the plugin in Play mode via CLAP state load
+            let play_state = serde_json::json!({
+                "version": "0.2.1",
+                "params": {},
+                "fields": { "settings": serde_json::json!({ "version": 2, "mode": "play" }).to_string() }
+            })
+            .to_string();
+            let mut framed = (play_state.len() as u64).to_le_bytes().to_vec();
+            framed.extend_from_slice(play_state.as_bytes());
+            let mut cursor = (framed.as_slice(), 0usize);
+            let istream = ClapIStream { ctx: &mut cursor as *mut _ as *mut c_void, read: Some(stream_read) };
+            assert!(((*state).load.unwrap())(plugin, &istream));
+
+            // Find Jaw parameter info
+            let count = ((*params).count.unwrap())(plugin);
+            let mut jaw_info = None;
+            for i in 0..count {
+                let mut info: ClapParamInfo = std::mem::zeroed();
+                assert!(((*params).get_info.unwrap())(plugin, i, &mut info));
+                if CStr::from_ptr(info.name.as_ptr()).to_str().unwrap() == "Jaw" {
+                    jaw_info = Some(info);
+                    break;
+                }
+            }
+            let jaw = jaw_info.expect("Jaw param");
+            let max_block = *blocks.iter().max().unwrap() as u32;
+            assert!(((*plugin).activate.unwrap())(plugin, FS, 1, max_block));
+            assert!(((*plugin).start_processing.unwrap())(plugin));
+
+            let mut pos = 0usize;
+            for &len in blocks {
+                let mut evs = Vec::new();
+                if pos == 0 {
+                    evs.push(Ev::Note(ClapEventNote {
+                        header: ClapEventHeader { size: std::mem::size_of::<ClapEventNote>() as u32, time: 0, space_id: 0, type_: 0, flags: 0 },
+                        note_id: 1,
+                        port_index: 0,
+                        channel: 0,
+                        key: 57,
+                        velocity: 0.8,
+                    }));
+                }
+                if 2048 >= pos && 2048 < pos + len {
+                    evs.push(Ev::Param(ClapEventParamValue {
+                        header: ClapEventHeader { size: std::mem::size_of::<ClapEventParamValue>() as u32, time: (2048 - pos) as u32, space_id: 0, type_: 5, flags: 0 },
+                        param_id: jaw.id,
+                        cookie: jaw.cookie,
+                        note_id: -1,
+                        port_index: -1,
+                        channel: -1,
+                        key: -1,
+                        value: 0.4,
+                    }));
+                }
+                if 2176 >= pos && 2176 < pos + len {
+                    evs.push(Ev::Param(ClapEventParamValue {
+                        header: ClapEventHeader { size: std::mem::size_of::<ClapEventParamValue>() as u32, time: (2176 - pos) as u32, space_id: 0, type_: 5, flags: 0 },
+                        param_id: jaw.id,
+                        cookie: jaw.cookie,
+                        note_id: -1,
+                        port_index: -1,
+                        channel: -1,
+                        key: -1,
+                        value: 0.9,
+                    }));
+                }
+                let mut l = vec![0.0f32; len];
+                let mut r = vec![0.0f32; len];
+                let mut ptrs = [l.as_mut_ptr(), r.as_mut_ptr()];
+                let mut audio_out = ClapAudioBuffer { data32: ptrs.as_mut_ptr(), data64: ptr::null_mut(), channel_count: 2, latency: 0, constant_mask: 0 };
+                let in_ev = ClapInputEvents { ctx: &mut evs as *mut _ as *mut c_void, size: Some(ev_size), get: Some(ev_get) };
+                let out_ev = ClapOutputEvents { ctx: ptr::null_mut(), try_push: Some(out_push) };
+                let proc = ClapProcess {
+                    steady_time: pos as i64,
+                    frames_count: len as u32,
+                    transport: ptr::null(),
+                    audio_inputs: ptr::null(),
+                    audio_outputs: &mut audio_out,
+                    audio_inputs_count: 0,
+                    audio_outputs_count: 1,
+                    in_events: &in_ev,
+                    out_events: &out_ev,
+                };
+                let status = ((*plugin).process.unwrap())(plugin, &proc as *const ClapProcess as *const _);
+                assert!(status > 0);
+                out_all.extend_from_slice(&l);
+                pos += len;
+            }
+            ((*plugin).stop_processing.unwrap())(plugin);
+            ((*plugin).deactivate.unwrap())(plugin);
+            ((*plugin).destroy.unwrap())(plugin);
+        }
+        out_all
+    };
+
+    // 512-frame blocks (event lands mid-block at 2176 = 2048 + 128) vs blocks split at 2176
+    let fixed_512 = render_blocks(&[512; 8]);
+    let split_at_event = render_blocks(&[512, 512, 512, 512, 128, 384, 512, 512, 512]);
+    assert_eq!(fixed_512.len(), split_at_event.len());
+    assert!(peak(&fixed_512) > 0.01, "Play note should sound");
+    let first_diff = fixed_512.iter().zip(&split_at_event).position(|(a, b)| a.to_bits() != b.to_bits());
+    assert_eq!(first_diff, None, "mid-block Jaw automation differed across block sizes");
 }

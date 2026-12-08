@@ -11,7 +11,7 @@ import { followSpoken, useSpeech } from "./speech.ts";
 import { useStore } from "./store.ts";
 
 /** Scalars at the head of a `/poll` response: POLL_HEADER in crates/chimera-plugin/src/bridge.rs. */
-const POLL_HEADER = 25;
+const POLL_HEADER = 26;
 /** Parameters are read every this many frames: about 20 times a second. */
 const PARAMS_EVERY = 3;
 /** The engine-load readout's window (ms). */
@@ -105,10 +105,19 @@ function followParams(p: Params): void {
   }
   let artic: Partial<HumanArtic> | null = null;
   for (const [key, map] of Object.entries(ARTIC_PARAMS) as [ArticKey, ArticParamMap][]) {
+    if (st.tipFree && (key === "ttX" || key === "ttY")) continue;
     const raw = p[map.id];
     if (raw === undefined || gestureOpen(map.id)) continue;
     const val = map.fromParam(raw);
     if (val !== st.artic[key]) (artic ??= {} as Partial<HumanArtic>)[key] = val;
+  }
+  if (st.tipFree) {
+    const next = artic ? { ...st.artic, ...artic } : st.artic;
+    const tip = restTip(next.jaw, next.tbX, next.tbY);
+    if (Math.abs(tip.x - st.artic.ttX) > 1e-6 || Math.abs(tip.y - st.artic.ttY) > 1e-6) {
+      (artic ??= {} as Partial<HumanArtic>).ttX = tip.x;
+      artic.ttY = tip.y;
+    }
   }
   const volume = dbToVolume(p.gain);
   const patch: Partial<ReturnType<typeof useStore.getState>> = {};
@@ -130,7 +139,7 @@ async function poll(): Promise<void> {
   const r = await request("/poll");
   const buf = await r.arrayBuffer();
   const h = new Float64Array(buf, 0, POLL_HEADER);
-  const [rev, syllables, cursor, sung, note, serial, busyNs, audioNs, , faulted, , female, child, spokenSerial, spokenLine, spokenGeneration, spokenT0, lines, speechCursor, beatStep, beatRunning, beatFollowing, hostBpm, samples, n] = h;
+  const [rev, syllables, cursor, sung, note, serial, busyNs, audioNs, , faulted, , female, child, spokenSerial, spokenLine, spokenGeneration, spokenT0, lines, speechCursor, beatStep, beatRunning, beatFollowing, hostBpm, tipFreeNum, samples, n] = h;
   if (n > 0) {
     const { t, nPh, nOr } = decodeTelemetry(new Float64Array(buf, 8 * POLL_HEADER, n), new Uint8Array(buf, 8 * (POLL_HEADER + n), TELE_LABELS));
     // a new voice's clock starts from zero: what's on the roll belongs to the old timeline
@@ -172,6 +181,16 @@ async function poll(): Promise<void> {
   void followSpoken(spokenSerial, spokenLine, spokenGeneration, spokenT0);
   const beat = useStore.getState().beat;
   if (beat.playing !== !!beatRunning || beat.following !== !!beatFollowing || beat.hostBpm !== hostBpm) useStore.setState({ beat: { ...beat, playing: !!beatRunning, following: !!beatFollowing, hostBpm } });
+  const liveTipFree = tipFreeNum !== 0;
+  const curSt = useStore.getState();
+  if (liveTipFree !== curSt.tipFree) {
+    if (liveTipFree) {
+      const tip = restTip(curSt.artic.jaw, curSt.artic.tbX, curSt.artic.tbY);
+      useStore.setState({ tipFree: true, artic: { ...curSt.artic, ttX: tip.x, ttY: tip.y } });
+    } else {
+      useStore.setState({ tipFree: false });
+    }
+  }
   const clock = engine.voiceClock() ?? 0;
   followPluginNote(note, sung, serial, clock);
   if (note !== shownNote) {

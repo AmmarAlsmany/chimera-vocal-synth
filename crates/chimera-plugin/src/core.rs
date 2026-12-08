@@ -5,7 +5,7 @@
 //! [`Core::reset`] don't block, allocate or free. The audio thread only `try_lock`s, and what it
 //! replaces it hands back through [`Pending`] for the main thread to free.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
 
 use chimera::anatomy::human::{ArticKey, ArticPatch, BodyMix, NEUTRAL, rest_tip};
@@ -364,7 +364,6 @@ pub struct UiNote {
 #[derive(Default)]
 pub struct Pending {
     pub artic: ArticPatch,
-    pub tip_free: Option<bool>,
     pub source: SourcePatch,
     pub hold: Option<bool>,
     pub mode: Option<Mode>,
@@ -481,10 +480,14 @@ pub struct Shared {
     pub syllables_version: AtomicU32,
     /// bumped when a state restore replaces everything
     pub revision: AtomicU32,
-    /// plain parameter values snapshotted at `rebuild` (off the audio thread), so the bridge can
-    /// re-assert restored values and end any pre-restore open host gestures after nih-plug's
-    /// output parameter queue.
-    pub restored_params: Mutex<Vec<(String, f32)>>,
+    /// Single source of truth for whether Play's tongue tip is pinned (`true` = pinned to
+    /// `tongue_tip_x`/`tongue_tip_y`, `false` = free, following `rest_tip`). Shared lock-free
+    /// between `PersistedSettings`, tip parameter callbacks, `Bridge`, `/poll` and `Core` so save,
+    /// rendering and editor always observe the same ordered state.
+    pub tip_pinned: Arc<AtomicBool>,
+    /// True when `ChimeraParams` callbacks (or `ui_harness`) drive `tip_pinned` directly; false in
+    /// standalone `Core` unit tests that pass `VoiceParams` without `ChimeraParams`.
+    pub callbacks_drive_tip: AtomicBool,
     pub cursor: AtomicI32,
     /// syllable sounding now (−1: none)
     pub sung: AtomicI32,
@@ -855,6 +858,7 @@ impl Core {
         core.engine.set_source(&SourcePatch { f0: Some(settings.f0), voiced: Some(settings.voiced), ..Default::default() });
         core.engine.set_beat_steps(&settings.beat.steps);
         core.engine.set_beat_tempo(Some(settings.beat.bpm), Some(settings.beat.swing));
+        shared.tip_pinned.store(!settings.tip_free, Ordering::Release);
         core.apply_params_with_snap(true);
         core.settle_expression();
         // a voice's first control step sizes some of its buffers: not on the audio thread
@@ -1268,14 +1272,13 @@ impl Core {
         }
     }
 
-    /// Take what the editor has sent, if the lock is free. Returns any explicit `tip_free` edit.
-    fn intake(&mut self, shared: &Shared) -> Option<bool> {
+    /// Take what the editor has sent, if the lock is free.
+    fn intake(&mut self, shared: &Shared) {
         if !shared.dirty.load(Ordering::Acquire) {
-            return None;
+            return;
         }
-        let Ok(mut p) = shared.pending.try_lock() else { return None };
+        let Ok(mut p) = shared.pending.try_lock() else { return };
         shared.dirty.store(false, Ordering::Release);
-        let mut explicit_tip_free = None;
         if let Some((mut voice, body)) = p.voice.take() {
             // the new voice has no score: a sung note would hang, and its coda has nowhere to go
             self.stop_notes();
@@ -1317,13 +1320,8 @@ impl Core {
             self.engine.set_source(&p.source);
             p.source = SourcePatch::default();
         }
-        if !p.artic.is_empty() || p.tip_free.is_some() {
-            if let Some(t) = p.tip_free {
-                self.tip_free = t;
-                explicit_tip_free = Some(t);
-            }
+        if !p.artic.is_empty() {
             p.artic = ArticPatch::default();
-            p.tip_free = None;
             self.apply_artic(false);
         }
         if let Some(hold) = p.hold.take() {
@@ -1421,7 +1419,6 @@ impl Core {
             }
             self.follow_expression();
         }
-        explicit_tip_free
     }
 
     fn follow_transport(&mut self, t: Transport, shared: &Shared) {
@@ -1446,13 +1443,14 @@ impl Core {
         let params_changed = *params != self.params;
         let tip_moved = params.tongue_tip_x != self.params.tongue_tip_x || params.tongue_tip_y != self.params.tongue_tip_y;
         self.params = *params;
-        let explicit_tip_free = self.intake(shared);
-        // Automating or moving either tongue-tip parameter pins the tip so DAW lanes are never
-        // inert; an explicit free from the page in the same block wins.
-        if tip_moved && explicit_tip_free != Some(true) {
-            self.tip_free = false;
+        self.intake(shared);
+        if tip_moved && !shared.callbacks_drive_tip.load(Ordering::Relaxed) {
+            shared.tip_pinned.store(true, Ordering::Release);
         }
-        if params_changed {
+        let tip_free = !shared.tip_pinned.load(Ordering::Acquire);
+        let tip_free_changed = tip_free != self.tip_free;
+        self.tip_free = tip_free;
+        if params_changed || tip_free_changed {
             self.apply_params();
         }
         self.follow_transport(transport, shared);

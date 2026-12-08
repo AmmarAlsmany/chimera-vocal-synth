@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LockResult, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Instant;
 
-use chimera::anatomy::human::{ArticPatch, NEUTRAL};
+use chimera::anatomy::human::{ArticKey, NEUTRAL};
 use chimera::phonetics::english::EnglishG2P;
 use chimera::voice::human_voice::DEFAULT_SOURCE;
 use nih_plug::params::persist::PersistentField;
@@ -42,21 +42,23 @@ pub fn g2p() -> &'static EnglishG2P {
     })
 }
 
-/// `Settings` persisted by nih-plug, paired with a lock-free `AtomicBool` for `tip_free`.
+/// `Settings` persisted by nih-plug, paired with a lock-free `AtomicBool` (`tip_pinned`) shared
+/// with `Shared`/`Core`.
 ///
 /// Moving `tongue_tip_x` or `tongue_tip_y` from a DAW automation lane can invoke the parameter's
-/// callback on the audio thread, where locking `RwLock<Settings>` is forbidden. Storing `tip_free`
-/// in an `AtomicBool` lets callbacks pin the tip wait-free while `PersistentField::map` and
-/// `/state` always read the live flag, and `PersistentField::set` (which nih-plug runs after
-/// restoring `state.params`) restores the project's saved `tip_free`.
+/// callback on the audio thread, where locking `RwLock<Settings>` is forbidden. Sharing one
+/// `AtomicBool` (`false` = free, `true` = pinned) between callbacks, `Bridge`, `Core`, `/poll` and
+/// `PersistedSettings` ensures save, rendering and editor always observe the same ordered state,
+/// and `PersistentField::set` (which nih-plug runs after restoring `state.params`) restores the
+/// project's saved `tip_free`.
 pub struct PersistedSettings {
     inner: RwLock<Settings>,
-    tip_free: Arc<AtomicBool>,
+    tip_pinned: Arc<AtomicBool>,
 }
 
 impl PersistedSettings {
-    fn new(tip_free: Arc<AtomicBool>) -> Self {
-        Self { inner: RwLock::new(Settings::default()), tip_free }
+    fn new(tip_pinned: Arc<AtomicBool>) -> Self {
+        Self { inner: RwLock::new(Settings::default()), tip_pinned }
     }
 
     pub fn read(&self) -> LockResult<RwLockReadGuard<'_, Settings>> {
@@ -70,16 +72,16 @@ impl PersistedSettings {
     /// Snapshot of `Settings` with the live `tip_free` flag merged in.
     pub fn read_snapshot(&self) -> Settings {
         let mut s = self.inner.read().unwrap_or_else(|e| e.into_inner()).clone();
-        s.tip_free = self.tip_free.load(Ordering::Relaxed);
+        s.tip_free = !self.tip_pinned.load(Ordering::Acquire);
         s
     }
 
     pub fn set_tip_free(&self, free: bool) {
-        self.tip_free.store(free, Ordering::Relaxed);
+        self.tip_pinned.store(!free, Ordering::Release);
     }
 
     pub fn tip_free(&self) -> bool {
-        self.tip_free.load(Ordering::Relaxed)
+        !self.tip_pinned.load(Ordering::Acquire)
     }
 }
 
@@ -87,7 +89,7 @@ impl PersistentField<'_, Settings> for PersistedSettings {
     fn set(&self, new_value: Settings) {
         let free = new_value.tip_free;
         *self.inner.write().unwrap_or_else(|e| e.into_inner()) = new_value;
-        self.tip_free.store(free, Ordering::Relaxed);
+        self.tip_pinned.store(!free, Ordering::Release);
     }
 
     fn map<F, R>(&self, f: F) -> R
@@ -108,11 +110,6 @@ impl PersistentField<'_, Settings> for PersistedSettings {
 pub fn rebuild(params: &ChimeraParams, shared: &Shared, voice: VoiceParams, fs: f64) -> Option<Core> {
     let _together = shared.transaction();
     let settings = params.settings.read_snapshot();
-    // Snapshot the restored parameter values before `process` can drain any pre-restore editor
-    // events sitting in nih-plug's output queue.
-    // SAFETY: `params` outlives the map
-    let restored: Vec<(String, f32)> = params.param_map().into_iter().map(|(id, p, _)| (id, unsafe { p.unmodulated_plain_value() })).collect();
-    *shared.restored_params.lock().unwrap_or_else(|e| e.into_inner()) = restored;
     let prepared = Prepared::of(&settings, shared);
     shared.restart(fs);
     // below this the airway goes unstable: stay silent rather than refusing to activate, which
@@ -230,14 +227,13 @@ fn signed_cm(name: &str, default: f64, min: f32, max: f32) -> FloatParam {
         .with_string_to_value(Arc::new(|t| parse_finite(t.trim().trim_end_matches("cm"))))
 }
 
-impl Default for ChimeraParams {
-    fn default() -> Self {
+impl ChimeraParams {
+    pub fn with_tip_pinned(tip_pinned: Arc<AtomicBool>) -> Self {
         let s = DEFAULT_SOURCE;
         let (tx, ty) = default_tip();
-        let tip_free = Arc::new(AtomicBool::new(true));
-        let pin_tip = |tf: &Arc<AtomicBool>| {
-            let tf = tf.clone();
-            Arc::new(move |_: f32| tf.store(false, Ordering::Relaxed))
+        let pin_tip = |tp: &Arc<AtomicBool>| {
+            let tp = tp.clone();
+            Arc::new(move |_: f32| tp.store(true, Ordering::Release))
         };
         Self {
             gain: FloatParam::new("Gain", 0.0, FloatRange::Linear { min: -30.0, max: 12.0 }).with_smoother(SmoothingStyle::Linear(20.0)).with_step_size(0.1).with_unit(" dB"),
@@ -259,8 +255,8 @@ impl Default for ChimeraParams {
             jaw: cm("Jaw", NEUTRAL.jaw, -0.1, 2.6, 1),
             tongue_x: cm("Tongue X", NEUTRAL.tb_x, 1.0, 4.8, 2),
             tongue_y: cm("Tongue Y", NEUTRAL.tb_y, 4.8, 9.2, 2),
-            tongue_tip_x: cm("Tongue Tip X", tx as f64, 3.5, 8.0, 2).with_callback(pin_tip(&tip_free)),
-            tongue_tip_y: cm("Tongue Tip Y", ty as f64, 5.0, 10.8, 2).with_callback(pin_tip(&tip_free)),
+            tongue_tip_x: cm("Tongue Tip X", tx as f64, 3.5, 8.0, 2).with_callback(pin_tip(&tip_pinned)),
+            tongue_tip_y: cm("Tongue Tip Y", ty as f64, 5.0, 10.8, 2).with_callback(pin_tip(&tip_pinned)),
             tongue_root: signed_cm("Tongue Root", NEUTRAL.root, -1.0, 1.0),
             tip_curl: percent("Tip Curl", NEUTRAL.tt_curl),
             labiodental: percent("Labiodental", NEUTRAL.labiodental),
@@ -278,9 +274,15 @@ impl Default for ChimeraParams {
                 })),
             larynx: signed_cm("Larynx", NEUTRAL.larynx, -1.6, 1.6),
             false_folds: percent("False Folds", NEUTRAL.ventricular),
-            settings: PersistedSettings::new(tip_free),
+            settings: PersistedSettings::new(tip_pinned),
             window: RwLock::new(bridge::WINDOW_DEFAULT),
         }
+    }
+}
+
+impl Default for ChimeraParams {
+    fn default() -> Self {
+        Self::with_tip_pinned(Arc::new(AtomicBool::new(false)))
     }
 }
 
@@ -321,38 +323,68 @@ impl ChimeraParams {
 /// Migrate a saved plugin state to the current parameter layout.
 ///
 /// Projects saved with Settings version 1 stored mouth, tongue and throat posture in
-/// `Settings.artic`. This moves those values into the corresponding host parameters (defaulting
+/// `Settings.artic`. This moves valid finite entries into the corresponding host parameters
+/// (ignoring malformed entries such as `null` without losing sibling fields, and defaulting
 /// missing ones to neutral so loading an old project into a modified instance resets to neutral),
 /// clears `Settings.artic`, preserves `Settings.tip_free`, and bumps `Settings.version`.
+/// Partial states that omit `"settings"` reset `Settings` to default, and out-of-range articulator
+/// parameter values are clamped to each parameter's range.
 pub fn migrate_state(state: &mut PluginState) {
     let defs = artic_param_defs();
-    if let Some(raw) = state.fields.get("settings")
-        && let Ok(mut settings) = serde_json::from_str::<Settings>(raw)
-        && settings.version < SETTINGS_VERSION
-    {
-        for def in defs {
-            state.params.entry(def.id.to_string()).or_insert_with(|| {
-                let val = settings.artic.get(def.key).filter(|x| x.is_finite()).map_or(def.default, |x| def.from_artic(x));
-                ParamValue::F32(val)
-            });
+    match state.fields.get("settings").and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok()) {
+        Some(serde_json::Value::Object(mut obj)) => {
+            let version = obj.get("version").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+            if version < SETTINGS_VERSION {
+                let artic_map = obj.get("artic").and_then(|v| v.as_object());
+                let read_artic = |key: ArticKey| -> Option<f64> {
+                    artic_map.and_then(|m| m.get(ArticKey::NAMES[key.index()])).and_then(|v| v.as_f64()).filter(|x| x.is_finite())
+                };
+                for def in defs {
+                    state.params.entry(def.id.to_string()).or_insert_with(|| {
+                        let val = read_artic(def.key).map_or(def.default, |x| def.from_artic(x));
+                        ParamValue::F32(val)
+                    });
+                }
+                // `ring` already existed in v1 and always won over `Settings.artic.epilarynx`, so
+                // only fall back to `settings.artic` if `ring` was absent from `state.params`.
+                state.params.entry(RING_PARAM_DEF.id.to_string()).or_insert_with(|| {
+                    let val = read_artic(RING_PARAM_DEF.key).map_or(RING_PARAM_DEF.default, |x| RING_PARAM_DEF.from_artic(x));
+                    ParamValue::F32(val)
+                });
+                obj.insert("artic".to_string(), serde_json::json!({}));
+                obj.insert("version".to_string(), serde_json::json!(SETTINGS_VERSION));
+                if let Ok(json) = serde_json::to_string(&serde_json::Value::Object(obj)) {
+                    state.fields.insert("settings".to_string(), json);
+                }
+            } else if obj.get("artic").is_some_and(|v| !v.as_object().is_some_and(|m| m.is_empty())) {
+                obj.insert("artic".to_string(), serde_json::json!({}));
+                if let Ok(json) = serde_json::to_string(&serde_json::Value::Object(obj)) {
+                    state.fields.insert("settings".to_string(), json);
+                }
+            }
         }
-        // `ring` already existed in v1 and always won over `Settings.artic.epilarynx`, so only
-        // fall back to `settings.artic` if `ring` was absent from `state.params`.
-        state.params.entry(RING_PARAM_DEF.id.to_string()).or_insert_with(|| {
-            let val = settings.artic.get(RING_PARAM_DEF.key).filter(|x| x.is_finite()).map_or(RING_PARAM_DEF.default, |x| RING_PARAM_DEF.from_artic(x));
-            ParamValue::F32(val)
-        });
-        settings.artic = ArticPatch::default();
-        settings.version = SETTINGS_VERSION;
-        if let Ok(json) = serde_json::to_string(&settings) {
-            state.fields.insert("settings".to_string(), json);
+        None if !state.fields.contains_key("settings") => {
+            if let Ok(json) = serde_json::to_string(&Settings::default()) {
+                state.fields.insert("settings".to_string(), json);
+            }
         }
-        return;
+        _ => {}
     }
-    // Even if `settings` is absent or already v2, ensure every new articulator parameter is
-    // present so nih-plug resets it to neutral instead of keeping a previous instance's value.
+    // Ensure every new articulator parameter is present (so nih-plug resets omitted params to
+    // neutral) and clamp finite out-of-range values to each parameter's range.
     for def in defs {
-        state.params.entry(def.id.to_string()).or_insert(ParamValue::F32(def.default));
+        match state.params.get_mut(def.id) {
+            Some(ParamValue::F32(v)) => {
+                *v = if v.is_finite() { v.clamp(def.min, def.max) } else { def.default };
+            }
+            Some(_) => {}
+            None => {
+                state.params.insert(def.id.to_string(), ParamValue::F32(def.default));
+            }
+        }
+    }
+    if let Some(ParamValue::F32(v)) = state.params.get_mut(RING_PARAM_DEF.id) {
+        *v = if v.is_finite() { v.clamp(RING_PARAM_DEF.min, RING_PARAM_DEF.max) } else { RING_PARAM_DEF.default };
     }
 }
 
@@ -366,7 +398,10 @@ pub struct Chimera {
 
 impl Default for Chimera {
     fn default() -> Self {
-        Self { params: Arc::new(ChimeraParams::default()), shared: Arc::new(Shared::default()), core: None, mono: Vec::new() }
+        let shared = Arc::new(Shared::default());
+        shared.callbacks_drive_tip.store(true, Ordering::Relaxed);
+        let params = Arc::new(ChimeraParams::with_tip_pinned(shared.tip_pinned.clone()));
+        Self { params, shared, core: None, mono: Vec::new() }
     }
 }
 
@@ -396,7 +431,7 @@ impl Plugin for Chimera {
         AudioIOLayout { main_input_channels: None, main_output_channels: NonZeroU32::new(1), ..AudioIOLayout::const_default() },
     ];
     const MIDI_INPUT: MidiConfig = MidiConfig::MidiCCs;
-    const SAMPLE_ACCURATE_AUTOMATION: bool = false;
+    const SAMPLE_ACCURATE_AUTOMATION: bool = true;
 
     type SysExMessage = ();
     type BackgroundTask = ();

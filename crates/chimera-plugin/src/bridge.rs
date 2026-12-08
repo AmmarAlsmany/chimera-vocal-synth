@@ -29,11 +29,11 @@ const NOT_BUILT: &str = "<!doctype html><body style='background:#000;color:#fff;
 /// Scalars at the head of a `/poll` response (f64, little-endian), in order: revision,
 /// syllablesVersion, cursor, sung, note, noteSerial, busyNs, audioNs, loadPeak, faulted, playing, the
 /// telemetry's female, child, spokenSerial, spokenLine, spokenGeneration, spokenT0, linesGeneration,
-/// speechCursor, beatStep, beatRunning, beatFollowing, hostBpm, the number of output samples, and the
-/// number of telemetry values. Those follow (see
-/// `TELE_HEADER`), then the `TELE_LABELS` bytes of active labels if there was telemetry, then the
-/// samples as f32. Keep in step with `src/ui/pluginState.ts`.
-pub const POLL_HEADER: usize = 25;
+/// speechCursor, beatStep, beatRunning, beatFollowing, hostBpm, tipFree, the number of output
+/// samples, and the number of telemetry values. Those follow (see `TELE_HEADER`), then the
+/// `TELE_LABELS` bytes of active labels if there was telemetry, then the samples as f32. Keep in
+/// step with `src/ui/pluginState.ts`.
+pub const POLL_HEADER: usize = 26;
 
 /// The editor window's first size, and the limits of its grip (points).
 pub const WINDOW_DEFAULT: (u32, u32) = (1280, 800);
@@ -183,8 +183,7 @@ pub struct Bridge {
     shared: Arc<Shared>,
     host: Box<dyn ParamHost>,
     /// `(revision, ids)` of parameters with an open host gesture: ended when the window closes or
-    /// when a state restore bumps `revision` (re-asserting the restored value so it wins over any
-    /// pre-restore event still in nih-plug's output parameter queue).
+    /// when a state restore bumps `revision`.
     open_gestures: Mutex<(u32, Vec<String>)>,
 }
 
@@ -194,9 +193,8 @@ impl Bridge {
         Bridge { params, shared, host, open_gestures: Mutex::new((rev, Vec::new())) }
     }
 
-    /// If a state restore bumped `revision` while editor gestures were open, re-assert each
-    /// parameter's restored plain value and close its gesture so the restore wins over any
-    /// pre-restore value still queued in nih-plug's output parameter buffer.
+    /// If a state restore bumped `revision` while editor gestures were open, close those stale
+    /// host gestures without writing any parameter values back.
     fn flush_stale_gestures(&self) {
         let rev = self.shared.revision.load(Ordering::Relaxed);
         let stale = {
@@ -207,14 +205,7 @@ impl Bridge {
             open.0 = rev;
             std::mem::take(&mut open.1)
         };
-        if stale.is_empty() {
-            return;
-        }
-        let restored: HashMap<String, f32> = self.shared.restored_params.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect();
         for id in stale {
-            if let Some(&val) = restored.get(&id) {
-                self.host.set(&id, val);
-            }
             self.host.end(&id);
         }
     }
@@ -321,6 +312,7 @@ impl Bridge {
             s.beat_running.load(Ordering::Relaxed) as u8 as f64,
             s.beat_following.load(Ordering::Relaxed) as u8 as f64,
             f64::from_bits(s.host_bpm.load(Ordering::Relaxed)),
+            (!s.tip_pinned.load(Ordering::Acquire)) as u8 as f64,
             scope.len() as f64,
             n as f64,
         ];
@@ -426,10 +418,10 @@ impl Bridge {
             }
             Command::Artic { tip_free } => {
                 // Every Play articulator is a host parameter; only `tip_free` travels here.
+                // `set_tip_free` writes the single atomic shared with `Core` and `PersistedSettings`.
                 let Some(t) = tip_free else { return };
                 settings().tip_free = t;
                 self.params.settings.set_tip_free(t);
-                shared.edit(|p| p.tip_free = Some(t));
             }
             Command::Source { values } => {
                 {

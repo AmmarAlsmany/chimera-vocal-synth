@@ -109,10 +109,11 @@ fn the_audio_threads_path_does_not_allocate() {
         }
         // the editor's commands
         shared.ui_note(UiNote { midi: 60, velocity: 96.0, on: true });
+        shared.tip_pinned.store(round % 2 != 0, std::sync::atomic::Ordering::Release);
         shared.edit(|p| {
             p.source = SourcePatch { voiced: Some(round % 2 == 0), f0: Some(200.0), ..Default::default() };
             p.artic = ArticPatch::default().with(ArticKey::TtX, 6.2).with(ArticKey::TtY, 8.1);
-            p.tip_free = Some(round % 2 == 0);
+            p.mode = Some(if round % 2 == 0 { Mode::Play } else { Mode::Sing });
             p.cursor = Some(1);
         });
         measured(&mut c, &params(), t, &mut buf, &[]);
