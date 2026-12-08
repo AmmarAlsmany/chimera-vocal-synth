@@ -1341,6 +1341,7 @@ impl Core {
                     && self.mode == Mode::Sing
                     && !self.sing_gliding
                     && (!self.params.mpe || ch == 0 || ch == expr_ch)
+                    && self.slide_landing[expr_ch] == 0
                     && !carried_reset
                     && self.engine.voice().score_f0_settled()
                 {

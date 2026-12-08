@@ -1515,7 +1515,9 @@ fn detached_sung_notes_and_vst3_late_mpe_bend_stay_at_30ms_even_with_long_glide(
                 Some(0) => {
                     let hold = (0.3 * FS) as usize;
                     run_with(&mut c, &shared, &p, &[(0, on(72))], hold, |_| 256);
-                    run_with(&mut c, &shared, &p, &[(0, off(72)), (0, on(57))], (0.4 * FS) as usize, |_| 256)
+                    // NoteOff + NoteOn on the same sample, plus a wheel move 60 ms into the new
+                    // detached note: proves reset_score_f0_age() cleared the first note's age.
+                    run_with(&mut c, &shared, &p, &[(0, off(72)), (0, on(57)), ((0.06 * FS) as usize, bend(0, 0.7))], (0.4 * FS) as usize, |_| 256)
                 }
                 Some(ms) => {
                     let hold = (0.3 * FS) as usize;
@@ -1541,12 +1543,13 @@ fn detached_sung_notes_and_vst3_late_mpe_bend_stay_at_30ms_even_with_long_glide(
     assert!(ui_fresh(0.03).iter().zip(&ui_fresh(0.5)).all(|(x, y)| x.to_bits() == y.to_bits()), "UI fresh note should use 30 ms onset");
 
     // 3. VST3 MPE ordering: a stale +12 st bend sits on channel 3, and the bend reset arrives
-    // AFTER NoteOn on the same sample, one small block (256 samples) later, or at the end of a
-    // 4096-sample block (4095 samples = ~93 ms) — even if a duplicate unchanged bend arrived first
-    // and the reset uses 14-bit MIDI centre (8192/16383). All stay at 30 ms and land cleanly on
-    // A3 (~220 Hz); a later expressive bend still glides at 600 ms.
+    // AFTER NoteOn on the same sample, one small block (256 samples) later, at 4095 samples, or
+    // at 6000 samples (~136 ms, after the 120 ms score_f0_settled gate opens) with a duplicate
+    // unchanged bend first and 14-bit MIDI centre (8192/16383). All stay at 30 ms and land cleanly
+    // on A3 (~220 Hz); a small expressive bend outside the 1e-4 centre window (0.502) and a later
+    // +12 st bend still engage 600 ms Glide.
     let midi_center = 8192.0f32 / 16383.0f32;
-    for (reset_delay, dup_at, center) in [(0usize, None, 0.5f32), (256, None, 0.5), (4095, Some(256), midi_center)] {
+    for (reset_delay, dup_at, center) in [(0usize, None, 0.5f32), (256, None, 0.5), (4095, Some(256), midi_center), (6000, Some(256), midi_center)] {
         let render = |glide: f32| {
             let shared = Shared::default();
             let settings = Settings { lyrics: "ah ah".into(), ..Default::default() };
@@ -1576,6 +1579,18 @@ fn detached_sung_notes_and_vst3_late_mpe_bend_stay_at_30ms_even_with_long_glide(
         let f_later_short = measure_pitch(&short_later[at_120ms..at_120ms + win]);
         let f_later_long = measure_pitch(&long_later[at_120ms..at_120ms + win]);
         assert!(f_later_short - f_later_long > 100.0, "bend after landing (delay {reset_delay}) must glide: short={f_later_short:.1}, long={f_later_long:.1}");
+    }
+    // Small expressive bend outside the 1e-4 centre window (0.502 ≈ +11 cents) on a carried
+    // channel after the 120 ms gate opens must engage 600 ms Glide, not be treated as a reset.
+    {
+        let shared = Shared::default();
+        let settings = Settings { lyrics: "ah ah".into(), ..Default::default() };
+        let mut c = core_with(&settings, &shared);
+        let setup = VoiceParams { vibrato: 0.0, glide: 0.03, ..params() };
+        let long = VoiceParams { vibrato: 0.0, glide: 0.6, ..params() };
+        run_with(&mut c, &shared, &setup, &[(0, on_ch(57, 3)), (4096, bend(3, 0.625)), (8192, off(57))], (0.4 * FS) as usize, |_| 256);
+        run_with(&mut c, &shared, &long, &[(0, on_ch(57, 3)), (6000, bend(3, 0.502))], 6512, |_| 256);
+        assert!((c.engine().voice().score_glide - 0.6).abs() < 1e-6, "small expressive bend 0.502 must engage 600 ms Glide, got {}", c.engine().voice().score_glide);
     }
 
     // 4. Small wheel move 51 ms into a consonant-heavy detached attack ("strengths") must not
@@ -1630,6 +1645,16 @@ fn detached_sung_notes_and_vst3_late_mpe_bend_stay_at_30ms_even_with_long_glide(
         let (cur_l, f_l) = reattack(0.6);
         assert_eq!((cur_s, cur_l), (0, 0), "same-pitch reattack still advances through both syllables");
         assert!((f_s - f_l).abs() < 1e-6 && f_l > 430.0, "same-pitch reattack must not stretch detached attack: short={f_s:.1}, long={f_l:.1}");
+
+        // Same-pitch reattack of an already-settled note + same-sample wheel bend stays on 30 ms
+        // during the 50 ms landing window.
+        let shared = Shared::default();
+        let settings = Settings { lyrics: "ah ah".into(), ..Default::default() };
+        let mut c = core_with(&settings, &shared);
+        let long = VoiceParams { vibrato: 0.0, glide: 0.6, ..params() };
+        run_with(&mut c, &shared, &long, &[(0, on(57))], (0.3 * FS) as usize, |_| 256);
+        run_with(&mut c, &shared, &long, &[(0, on(57)), (0, bend(0, 0.8))], 256, |_| 256);
+        assert!((c.engine().voice().score_glide - 0.03).abs() < 1e-6, "same-sample bend on same-pitch reattack should stay at 30 ms during landing");
 
         // Settled vowel with MPE off: duplicate wheel value on another channel keeps score_glide at 30 ms,
         // then a genuine wheel move engages 600 ms Glide.
