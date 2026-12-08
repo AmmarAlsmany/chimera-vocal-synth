@@ -578,8 +578,8 @@ pub struct Core {
     hold: bool,
     /// keys down in Play, oldest first
     play_keys: Vec<u8>,
-    /// in Sing, whether the current pitch move should use the Glide parameter (legato, melisma,
-    /// key-release fallback, or bend after landing) rather than the fixed 30 ms detached-note onset
+    /// in Sing, whether the current note-to-note move should use the Glide parameter (legato,
+    /// melisma, or key-release fallback) rather than the fixed 30 ms detached-note onset
     sing_gliding: bool,
     /// keys down per owner, as bit masks: a pitch lifts when its last owner lets go
     host_keys: u128,
@@ -614,9 +614,6 @@ pub struct Core {
     /// samples): a slide in it is where the finger landed, not a move
     slide_landing: [usize; 16],
     landing: usize,
-    /// bit mask of channels whose current note inherited a non-centered bend from an earlier note
-    /// (so an initial reset back to center arriving later in a large VST3 block stays on 30 ms)
-    carried_bend: u16,
     /// the last bend from any channel: the wheel when MPE is off
     last_bend: f32,
     /// the channel each key last started on (the on-screen keys: 0)
@@ -702,7 +699,6 @@ impl Core {
             slide_origin: [0.5; 16],
             slide_landing: [0; 16],
             landing: (SLIDE_LANDING * sample_rate) as usize,
-            carried_bend: 0,
             last_bend: 0.5,
             note_channel: [0; 128],
             last_on: None,
@@ -862,12 +858,6 @@ impl Core {
         self.note_channel[midi as usize] = channel;
         self.slide_origin[ch] = self.slide[ch];
         self.slide_landing[ch] = self.landing;
-        // 1e-4 covers both 0.5 and 14-bit MIDI centre (8192/16383 ≈ 0.50003) without catching bends
-        if channel != 0 && (self.bend[ch] - 0.5).abs() >= 1e-4 {
-            self.carried_bend |= 1 << ch;
-        } else {
-            self.carried_bend &= !(1 << ch);
-        }
         // a controller needn't send a closing zero
         self.key_pressure[midi as usize] = 0.0;
         self.last_on = Some(midi);
@@ -887,7 +877,6 @@ impl Core {
     fn clear_expression(&mut self) {
         self.bend = [0.5; 16];
         self.last_bend = 0.5;
-        self.carried_bend = 0;
         self.pressure = [0.0; 16];
         self.slide = [0.5; 16];
         self.slide_origin = [0.5; 16];
@@ -908,10 +897,7 @@ impl Core {
                 match self.singer.sounding_note() {
                     Some(prev) if prev != midi => self.sing_gliding = true,
                     Some(_) => {}
-                    None => {
-                        self.sing_gliding = false;
-                        self.engine.voice_mut().reset_score_f0_age();
-                    }
+                    None => self.sing_gliding = false,
                 }
                 self.apply_glide();
                 self.singer.note_on(&mut self.engine, midi, velocity);
@@ -1325,29 +1311,8 @@ impl Core {
             // not a controller reset: the wheel stays where it is
             Event::AllOff => self.stop_notes(),
             Event::Bend { channel, value } => {
-                let ch = (channel & 15) as usize;
-                let ch_changed = self.bend[ch] != value;
-                let changed = if self.params.mpe { ch_changed } else { self.last_bend != value };
-                let was_carried = ch_changed && (self.carried_bend & (1 << ch) != 0);
-                if ch_changed {
-                    self.carried_bend &= !(1 << ch);
-                }
-                self.bend[ch] = value;
+                self.bend[(channel & 15) as usize] = value;
                 self.last_bend = value;
-                let expr_ch = self.expr_channel as usize;
-                // 1e-4 covers both 0.5 and 14-bit MIDI centre (8192/16383) without catching bends
-                let carried_reset = was_carried && self.params.mpe && ch != 0 && (value - 0.5).abs() < 1e-4;
-                if changed
-                    && self.mode == Mode::Sing
-                    && !self.sing_gliding
-                    && (!self.params.mpe || ch == 0 || ch == expr_ch)
-                    && self.slide_landing[expr_ch] == 0
-                    && !carried_reset
-                    && self.engine.voice().score_f0_settled()
-                {
-                    self.sing_gliding = true;
-                    self.apply_glide();
-                }
                 self.update_bend();
             }
             Event::Pressure { channel, value } => {

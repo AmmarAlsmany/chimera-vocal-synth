@@ -121,6 +121,7 @@ impl Engine {
         // the performer's breath, not the voice's (which includes breath from the score)
         self.voice.set_gate(self.gate_level);
         self.voice.bend = prev.bend;
+        self.voice.bend_sm = prev.bend_sm;
         self.voice.score_glide = prev.score_glide;
         // the new voice's clock starts at zero: keep the beat's phase across the switch, and
         // queue again the hits the old voice's score was holding (built for the new body)

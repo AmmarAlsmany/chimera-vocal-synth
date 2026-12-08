@@ -249,8 +249,6 @@ pub struct HumanVoice {
     base_abduction: f64,
     base_closure: f64,
     score_f0: Option<f64>,
-    /// time (s) `score_f0` has been continuously active since the current note started
-    score_f0_time: f64,
     lim_env: f64,
     lim_hold: i64,
     lim_hold_n: i64,
@@ -259,6 +257,8 @@ pub struct HumanVoice {
     pub max_penetration: f64,
     /// pitch bend (ratio), on top of whatever sets the pitch
     pub bend: f64,
+    /// smoothed pitch bend ratio (moves at 30 ms for scored voices, `source.glide` otherwise)
+    pub(crate) bend_sm: f64,
     /// pitch glide time constant while a score controls pitch (s), floored at [`SCORE_GLIDE`]
     pub score_glide: f64,
 }
@@ -320,13 +320,13 @@ impl HumanVoice {
             base_abduction: 0.0,
             base_closure: 0.0,
             score_f0: None,
-            score_f0_time: 0.0,
             lim_env: 0.0,
             lim_hold: 0,
             lim_hold_n: crate::math::js_round(0.025 * fs_out) as i64,
             lim_release: exp(-1.0 / (0.2 * fs_out)),
             max_penetration: 0.1,
             bend: 1.0,
+            bend_sm: 1.0,
             score_glide: SCORE_GLIDE,
         };
         let x = v.artic.x;
@@ -382,17 +382,6 @@ impl HumanVoice {
     /// breath/voice on (1) or off (0); intermediate values scale the pressure
     pub fn set_gate(&mut self, level: f64) {
         self.gate_target = clamp(level, 0.0, 1.5);
-    }
-
-    /// Whether the current scored pitch has been active long enough (~4 × `SCORE_GLIDE`) for a
-    /// detached note's 30 ms attack to have settled, independent of any ongoing controller bend.
-    pub fn score_f0_settled(&self) -> bool {
-        self.score_f0_time >= 0.12
-    }
-
-    /// Reset the scored-pitch age counter (e.g. when a new detached note starts over a tail).
-    pub fn reset_score_f0_age(&mut self) {
-        self.score_f0_time = 0.0;
     }
 
     fn apply_source(&mut self) {
@@ -559,10 +548,8 @@ impl HumanVoice {
             if pf.weight > 0.0 {
                 f0_target = (self.source.f0 * 0.02 + pf.value * pf.weight) / (0.02 + pf.weight);
                 self.score_f0 = Some(f0_target);
-                self.score_f0_time += dt;
             } else {
                 self.score_f0 = None;
-                self.score_f0_time = 0.0;
             }
             if js_trunc_i32(self.clock * 10.0) != js_trunc_i32((self.clock - dt) * 10.0) {
                 self.score.prune(t - 0.2);
@@ -572,7 +559,6 @@ impl HumanVoice {
             self.glottis.params.abduction = self.base_abduction;
             self.glottis.params.closure = self.base_closure;
             self.score_f0 = None;
-            self.score_f0_time = 0.0;
         }
         self.clock += dt;
         // contact constraint on the frame computed anyway; re-apply only if a correction was made
@@ -616,10 +602,15 @@ impl HumanVoice {
         // vocal effort follows the pressure actually applied: a harder breath (a louder sung note)
         // gives wider, sharper-closing pulses, as in real phonation, not just more flow
         self.glottis.params.effort = effort_at(self.source.pressure * self.gate);
-        // pitch glide
+        // pitch glide: scored note pitch uses score_glide (floored at 30 ms) while bends stay at
+        // 30 ms whenever scored or gliding in Sing; unscored pitch and bends follow source.glide
         let g = if self.score_f0.is_some() { js_max(SCORE_GLIDE, self.score_glide) } else { js_max(0.002, self.source.glide) };
-        self.f0 *= pow(f0_target * self.bend / self.f0, 1.0 - exp(-dt / g));
-        self.glottis.params.f0 = self.f0;
+        self.f0 *= pow(f0_target / self.f0, 1.0 - exp(-dt / g));
+        let gb = if self.score_f0.is_some() || self.score_glide > SCORE_GLIDE { SCORE_GLIDE } else { js_max(0.002, self.source.glide) };
+        if self.bend != 1.0 || self.bend_sm != 1.0 {
+            self.bend_sm *= pow(self.bend / self.bend_sm, 1.0 - exp(-dt / gb));
+        }
+        self.glottis.params.f0 = self.f0 * self.bend_sm;
         // smoothed mean flow per tract node (for particle speeds)
         let a = 1.0 - exp(-dt / 0.03);
         let n_ph = self.airway.n_ph;
