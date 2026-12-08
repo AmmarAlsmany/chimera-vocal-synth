@@ -1509,27 +1509,50 @@ fn glide_slows_legato_sung_notes_and_melismas_but_not_bends() {
     let expected_up = 2.0_f64.powf(1.0 - (-t_20ms / 0.03).exp());
     let expected_down = 2.0_f64.powf((-t_20ms / 0.03).exp());
 
-    // Unscored onset gap ("stay" starts with unvoiced /s t/ before vowel F0)
-    let onset_bend_ratio = |glide: f32| {
+    // Unscored onset gap ("stay" starts with unvoiced /s t/ before vowel F0): both bend up and
+    // return to centre (recycled MPE channel reset) follow 30 ms across 5/30/31/600 ms.
+    let onset_bend_ratio = |glide: f32, return_to_center: bool| {
         let run_case = |with_bend: bool| {
             let shared = Shared::default();
-            let settings = Settings { lyrics: "stay".into(), ..Default::default() };
+            let settings = Settings { lyrics: "ah stay".into(), ..Default::default() };
             let mut c = core_with(&settings, &shared);
             let p = VoiceParams { vibrato: 0.0, glide, ..params() };
-            let mut evs = vec![(0, on_ch(57, 2))];
-            if with_bend {
-                evs.push((0, bend(2, 0.625)));
+            if return_to_center {
+                // Pre-bend ch 2 on a brief note, release, let silence settle with bend still held.
+                let mut pre = vec![(0, on_ch(57, 2)), ((0.1 * FS) as usize, off(57))];
+                if with_bend {
+                    pre.push((0, bend(2, 0.625)));
+                }
+                run_with(&mut c, &shared, &p, &pre, (0.4 * FS) as usize, |_| 256);
+                let mut evs = vec![(0, on_ch(57, 2))];
+                if with_bend {
+                    evs.push((0, bend(2, 0.5)));
+                }
+                run_with(&mut c, &shared, &p, &evs, step_20ms, |_| 64);
+            } else {
+                // Skip "ah" by starting straight on "stay"
+                let settings = Settings { lyrics: "stay".into(), ..Default::default() };
+                c = core_with(&settings, &shared);
+                let mut evs = vec![(0, on_ch(57, 2))];
+                if with_bend {
+                    evs.push((0, bend(2, 0.625)));
+                }
+                run_with(&mut c, &shared, &p, &evs, step_20ms, |_| 64);
             }
-            run_with(&mut c, &shared, &p, &evs, step_20ms, |_| 64);
             c.engine().voice().glottis.params.f0
         };
         run_case(true) / run_case(false)
     };
-    for glide in [0.03_f32, 0.031, 0.6] {
-        let r = onset_bend_ratio(glide);
+    for glide in [0.005_f32, 0.03, 0.031, 0.6] {
+        let up = onset_bend_ratio(glide, false);
+        let down = onset_bend_ratio(glide, true);
         assert!(
-            (r - expected_up).abs() < 0.03,
-            "unscored onset bend at Glide={glide}s should follow 30 ms ({expected_up:.3}), got {r:.3}"
+            (up - expected_up).abs() < 0.03,
+            "unscored onset bend up at Glide={glide}s should follow 30 ms ({expected_up:.3}), got {up:.3}"
+        );
+        assert!(
+            (down - expected_down).abs() < 0.03,
+            "unscored onset bend return at Glide={glide}s should follow 30 ms ({expected_down:.3}), got {down:.3}"
         );
     }
 
@@ -1640,17 +1663,20 @@ fn detached_sung_notes_stay_at_30ms_even_with_long_glide() {
     assert_eq!((cur_s, cur_l), (0, 0), "same-pitch reattack still advances through both syllables");
     assert!(wav_s.iter().zip(&wav_l).all(|(a, b)| a.to_bits() == b.to_bits()), "same-pitch reattack must not stretch detached attack");
 
-    // 4. Releasing every key after a preceding legato clears sing_gliding, so automating Glide
-    // during the rest does not alter resting pitch recovery or the following detached attack.
+    // 4. Releasing every key after a preceding legato latches the tail glide and returns
+    // source.glide to 60 ms, so automating Glide during the rest does not alter resting pitch
+    // recovery or the following detached attack.
     let after_legato_rest = |rest_glide: f32| {
         let shared = Shared::default();
         let settings = Settings { lyrics: "ah ah ah".into(), ..Default::default() };
         let mut c = core_with(&settings, &shared);
         let base = VoiceParams { vibrato: 0.0, glide: 0.03, ..params() };
         let rest_p = VoiceParams { vibrato: 0.0, glide: rest_glide, ..params() };
-        // Identical legato history (A3 -> A4) at 30 ms, then release both keys.
+        // Identical legato history (A3 -> A4) at 30 ms, then release both keys under base Glide.
         run_with(&mut c, &shared, &base, &[(0, on(57)), ((0.2 * FS) as usize, on(69))], (0.4 * FS) as usize, |_| 256);
-        let rest = run_with(&mut c, &shared, &rest_p, &[(0, off(57)), (0, off(69))], (0.15 * FS) as usize, |_| 256);
+        run_with(&mut c, &shared, &base, &[(0, off(57)), (0, off(69))], 256, |_| 256);
+        // Automate Glide during the release/rest once all keys are up.
+        let rest = run_with(&mut c, &shared, &rest_p, &[], (0.15 * FS) as usize, |_| 256);
         let rest_f0 = c.engine().voice().glottis.params.f0;
         let next = run_with(&mut c, &shared, &rest_p, &[(0, on(72))], (0.3 * FS) as usize, |_| 256);
         (rest_f0, rest, next)
@@ -1660,6 +1686,27 @@ fn detached_sung_notes_stay_at_30ms_even_with_long_glide() {
     assert_eq!(rf0_s.to_bits(), rf0_l.to_bits(), "automating Glide during rest after legato must not alter resting pitch: 30ms={rf0_s:.2}, 600ms={rf0_l:.2}");
     assert!(rest_s.iter().zip(&rest_l).all(|(a, b)| a.to_bits() == b.to_bits()), "rest audio after legato must be bit-identical");
     assert!(next_s.iter().zip(&next_l).all(|(a, b)| a.to_bits() == b.to_bits()), "detached attack after legato + rest must be bit-identical");
+
+    // 4b. Releasing every key mid-slide (with a voiced coda "ah home" at Glide = 600 ms) keeps
+    // the in-flight slide smooth through the scored tail instead of snapping to 30 ms, uses 60 ms
+    // for unscored rest recovery, and returns to 30 ms on the next detached note.
+    {
+        let shared = Shared::default();
+        let settings = Settings { lyrics: "ah home ah".into(), ..Default::default() };
+        let mut c = core_with(&settings, &shared);
+        let long = VoiceParams { vibrato: 0.0, glide: 0.6, ..params() };
+        run_with(&mut c, &shared, &long, &[(0, on(57))], (0.35 * FS) as usize, |_| 256);
+        // Start A3 -> A4 legato slide, release both keys after 40 ms while still mid-slide.
+        run_with(&mut c, &shared, &long, &[(0, on(69))], (0.04 * FS) as usize, |_| 256);
+        run_with(&mut c, &shared, &long, &[(0, off(57)), (0, off(69))], (0.05 * FS) as usize, |_| 256);
+        let tail_f0 = c.engine().voice().glottis.params.f0;
+        assert!(tail_f0 < 275.0, "releasing mid-slide must not snap pitch to 30 ms in the scored tail: got {tail_f0:.1} Hz");
+        assert!((c.engine().voice().source.glide - 0.06).abs() < 1e-9, "unscored rest recovery after release must use 60 ms, got {}", c.engine().voice().source.glide);
+        // Next detached note resets score_glide back to 30 ms.
+        run_with(&mut c, &shared, &long, &[], (0.25 * FS) as usize, |_| 256);
+        run_with(&mut c, &shared, &long, &[(0, on(72))], 256, |_| 256);
+        assert!((c.engine().voice().score_glide - 0.03).abs() < 1e-9, "next detached note after mid-slide release must use 30 ms");
+    }
 
     // 5. A dash melisma ("-") pressed with no key held starts a detached vowel at 30 ms.
     let detached_dash = |glide: f32| {

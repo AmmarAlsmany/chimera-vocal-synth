@@ -569,6 +569,20 @@ impl Shared {
     }
 }
 
+/// Sing mode's note-to-note glide state, driven purely by key presses and releases.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SingGlide {
+    /// Detached note or silence: 30 ms scored, 60 ms unscored.
+    Off,
+    /// Key held after a note-to-note move (legato, held melisma, or key-release fallback):
+    /// follows the Glide parameter (30 ms floor; 60 ms floor during unscored consonant gaps).
+    Active,
+    /// Every key released from `Active`: finishes any in-flight scored release/coda at the
+    /// latched glide time constant while unscored rest recovery uses 60 ms and rest automation
+    /// does not affect either.
+    Tail(f64),
+}
+
 pub struct Core {
     engine: Engine,
     singer: Singer,
@@ -578,9 +592,8 @@ pub struct Core {
     hold: bool,
     /// keys down in Play, oldest first
     play_keys: Vec<u8>,
-    /// in Sing, whether the current note-to-note move should use the Glide parameter (legato,
-    /// melisma, or key-release fallback) rather than the fixed 30 ms detached-note onset
-    sing_gliding: bool,
+    /// Sing's note-to-note glide state
+    sing_glide: SingGlide,
     /// keys down per owner, as bit masks: a pitch lifts when its last owner lets go
     host_keys: u128,
     ui_keys: u128,
@@ -674,7 +687,7 @@ impl Core {
             params,
             hold: false,
             play_keys: Vec::with_capacity(128),
-            sing_gliding: false,
+            sing_glide: SingGlide::Off,
             host_keys: 0,
             ui_keys: 0,
             start_syllable: settings.start_syllable,
@@ -752,11 +765,14 @@ impl Core {
     /// and Sing state.
     fn glide_times(&self) -> (f64, f64, Option<f64>) {
         match self.mode {
-            Mode::Sing if self.sing_gliding => {
-                let g = (self.params.glide as f64).max(SCORE_GLIDE);
-                (g.max(DEFAULT_SOURCE.glide), g, Some(SCORE_GLIDE))
-            }
-            Mode::Sing => (DEFAULT_SOURCE.glide, SCORE_GLIDE, Some(SCORE_GLIDE)),
+            Mode::Sing => match self.sing_glide {
+                SingGlide::Active => {
+                    let g = (self.params.glide as f64).max(SCORE_GLIDE);
+                    (g.max(DEFAULT_SOURCE.glide), g, Some(SCORE_GLIDE))
+                }
+                SingGlide::Tail(g) => (DEFAULT_SOURCE.glide, g, Some(SCORE_GLIDE)),
+                SingGlide::Off => (DEFAULT_SOURCE.glide, SCORE_GLIDE, Some(SCORE_GLIDE)),
+            },
             Mode::Play => (self.params.glide as f64, SCORE_GLIDE, None),
             Mode::Speak | Mode::Beatbox => (DEFAULT_SOURCE.glide, SCORE_GLIDE, None),
         }
@@ -898,9 +914,9 @@ impl Core {
         match self.mode {
             Mode::Sing => {
                 match self.singer.sounding_note() {
-                    Some(prev) if prev != midi => self.sing_gliding = true,
+                    Some(prev) if prev != midi => self.sing_glide = SingGlide::Active,
                     Some(_) => {}
-                    None => self.sing_gliding = false,
+                    None => self.sing_glide = SingGlide::Off,
                 }
                 self.apply_glide();
                 self.singer.note_on(&mut self.engine, midi, velocity);
@@ -927,10 +943,12 @@ impl Core {
                 self.singer.note_off(&mut self.engine, midi);
                 let now = self.singer.sounding_note();
                 if now.is_none() {
-                    self.sing_gliding = false;
-                    self.apply_glide();
+                    if matches!(self.sing_glide, SingGlide::Active) {
+                        self.sing_glide = SingGlide::Tail((self.params.glide as f64).max(SCORE_GLIDE));
+                        self.apply_glide();
+                    }
                 } else if now != was {
-                    self.sing_gliding = true;
+                    self.sing_glide = SingGlide::Active;
                     self.apply_glide();
                 }
             }
@@ -951,7 +969,7 @@ impl Core {
     /// Stop everything the keys are doing.
     fn stop_notes(&mut self) {
         self.singer.stop_all(&mut self.engine);
-        self.sing_gliding = false;
+        self.sing_glide = SingGlide::Off;
         self.apply_glide();
         self.play_keys.clear();
         self.host_keys = 0;
