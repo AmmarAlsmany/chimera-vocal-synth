@@ -56,7 +56,7 @@ async function until(name: string, fn: () => Promise<unknown> | unknown, ms = 10
 }
 
 const state = () => page.evaluate(() => fetch("/state").then((r) => r.json()));
-const tele = () => page.evaluate(() => (window as never as { __chimeraEngine: { latest: { t: { clock: number; voicing: number; gate: number; f0: number }; body: { female: number } } | null } }).__chimeraEngine.latest && { ...(window as never as { __chimeraEngine: { latest: { t: { clock: number; voicing: number; gate: number; f0: number } } } }).__chimeraEngine.latest.t, body: (window as never as { __chimeraEngine: { latest: { body: { female: number; child: number } } } }).__chimeraEngine.latest.body });
+const tele = () => page.evaluate(() => (window as never as { __chimeraEngine: { latest: { t: { clock: number; voicing: number; gate: number; f0: number; artic: number[] }; body: { female: number; child: number } } | null } }).__chimeraEngine.latest && { ...(window as never as { __chimeraEngine: { latest: { t: { clock: number; voicing: number; gate: number; f0: number; artic: number[] } } } }).__chimeraEngine.latest.t, body: (window as never as { __chimeraEngine: { latest: { body: { female: number; child: number } } } }).__chimeraEngine.latest.body });
 const next = () => page.locator(".syl.next").textContent();
 const params = () => fetch(`${base}/params`).then((r) => r.json() as Promise<Record<string, number>>);
 
@@ -216,6 +216,34 @@ try {
   await page.getByRole("button", { name: "Whisper" }).click();
   await until("a saved setting reaches the project", async () => (await state()).settings.voiced === false);
   await page.getByRole("button", { name: "Whisper" }).click();
+
+  // Play's mouth, tongue and throat controls are host parameters, both ways
+  await page.getByRole("button", { name: "Mouth", exact: true }).click();
+  const rounding = page.getByRole("slider", { name: "Rounding" });
+  await rounding.focus();
+  await page.keyboard.press("End");
+  await until("Rounding knob moves the rounding host parameter", async () => Math.abs((await params()).rounding - 1) < 0.02);
+  await until("and moves lipWidth (1 - rounding) in the engine", async () => ((await tele())?.artic[9] ?? 1) < 0.15);
+  await host("param", "jaw=2.0");
+  const jaw = page.getByRole("slider", { name: "Jaw" });
+  await until("host automation moves the Jaw encoder", async () => (await jaw.getAttribute("aria-valuetext")) === "2.0 cm");
+  await until("and opens the engine's jaw", async () => ((await tele())?.artic[0] ?? 0) > 1.8);
+  // Vowel map drag moves tongue_x / tongue_y host parameters
+  const vmap = page.locator("canvas.vowel-map");
+  const vbox = (await vmap.boundingBox())!;
+  const beforeTbX = (await params()).tongue_x;
+  await page.mouse.move(vbox.x + vbox.width * 0.18, vbox.y + vbox.height * 0.18);
+  await page.mouse.down();
+  await page.mouse.move(vbox.x + vbox.width * 0.82, vbox.y + vbox.height * 0.82, { steps: 4 });
+  await page.mouse.up();
+  await until("dragging the vowel map moves tongue_x/tongue_y host parameters", async () => Math.abs((await params()).tongue_x - beforeTbX) > 0.15);
+  // Throat → Twang shares the `ring` host parameter with Sing's Ring
+  await page.getByRole("button", { name: "Throat", exact: true }).click();
+  await host("param", "ring=0.75");
+  const twang = page.getByRole("slider", { name: "Twang" });
+  await until("host ring parameter moves Play's Twang encoder", async () => (await twang.getAttribute("aria-valuetext")) === "75 %");
+  await host("param", "ring=0");
+
   // the 3D face is a chunk of its own, over the same protocol
   await page.getByRole("checkbox", { name: "3D" }).click().catch(() => page.getByText("3D", { exact: true }).click());
   await page.waitForTimeout(1500);
@@ -223,9 +251,13 @@ try {
   await page.getByRole("radio", { name: "Sing" }).click();
   await until("back to Sing", async () => (await state()).settings.mode === "sing");
 
-  // ---- a project restored while the window is open
-  await host("restore", JSON.stringify({ version: 1, lyrics: "la la land", body: { female: 0, child: 1 }, mode: "play", artic: { jaw: 1.5 }, tipFree: true, voiced: true, f0: 300, startSyllable: 0 }));
+  // ---- a project restored while the window is open (v1 Settings.artic migrates to host params)
+  await host("restore", JSON.stringify({ version: 1, lyrics: "la la land", body: { female: 0, child: 1 }, mode: "play", artic: { jaw: 1.5, lipWidth: 0.2 }, tipFree: true, voiced: true, f0: 300, startSyllable: 0 }));
   await until("a restore replaces the mode on the page", async () => (await page.locator(".right-play").count()) === 1);
+  await until("v1 posture migrated to host parameters", async () => {
+    const p = await params();
+    return Math.abs(p.jaw - 1.5) < 1e-4 && Math.abs(p.rounding - 0.8) < 1e-4;
+  });
   // a page that hasn't seen the restore yet can't overwrite it
   await page.evaluate(() => window.ipc!.postMessage(JSON.stringify({ rev: -2, type: "lyrics", text: "stale" })));
   await page.waitForTimeout(100);
@@ -242,7 +274,7 @@ try {
   await reopened.waitForSelector(".topbar");
   check("a reopened window shows the project", (await reopened.locator(".lyrics textarea").inputValue()) === "la la land");
   const after = await state();
-  check("and sent nothing back", after.settings.lyrics === "la la land" && after.settings.body.child === 1 && after.settings.artic.jaw === 1.5 && after.settings.f0 === 300, after.settings);
+  check("and sent nothing back", after.settings.lyrics === "la la land" && after.settings.body.child === 1 && after.settings.version === 2 && after.settings.artic.jaw === undefined && Math.abs(after.params.jaw - 1.5) < 1e-4 && after.settings.f0 === 300, { settings: after.settings, jaw: after.params.jaw });
   await reopened.close();
 
   // ---- the live spectrum: the output's samples reach the page's analysers
@@ -329,11 +361,14 @@ try {
   await until("and out of Speak again", async () => (await state()).settings.mode === modeBefore);
 
   // ---- Beatbox: the pattern follows the host, and notes are pads or a hum
+  const jawBeforeBeatbox = (await params()).jaw;
   await page.getByRole("radio", { name: /^beatbox$/i }).click();
   await until("Rust is in Beatbox, in its ready posture", async () => {
     const s = (await state()).settings;
-    return s.mode === "beatbox" && s.artic.jaw === 0.4;
+    const t = await tele();
+    return s.mode === "beatbox" && t !== null && Math.abs(t.artic[0] - 0.4) < 0.08;
   });
+  check("entering Beatbox keeps Play's jaw parameter untouched", Math.abs((await params()).jaw - jawBeforeBeatbox) < 1e-4);
   // Beatbox's main button, and the pattern and tempo it shows (main's action bar and Tempo screen)
   const playButton = page.locator(".right-beatbox .act-primary");
   const pattern = () => page.getByRole("combobox", { name: "Pattern" }).evaluate((s: HTMLSelectElement) => s.selectedOptions[0]?.textContent ?? "");

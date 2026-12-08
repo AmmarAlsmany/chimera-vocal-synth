@@ -218,16 +218,43 @@ Not handled: the same pitch held on two channels is one key (the first note-off 
 
 ## State
 
-Host parameters (automatable): output gain, vibrato depth and rate, breath, pressed, bright,
-breathy, rough, fry, glide, ring, restart lyrics, MPE. IDs are permanent once released.
+Host parameters (automatable; IDs are permanent once released):
 
-Everything else is one `#[persist]` JSON field, `Settings`: lyrics, body, mode, posture (the
-articulators changed from neutral, and `tip_free`), voiced, the Play-mode pitch, the start syllable,
-and a version number. nih-plug restores it before `initialize`, which rebuilds `Core` from it, clears
-`Pending` and bumps the state revision. The cursor, held notes and Play's Breathe hold aren't
-saved.
+- **Voice & host:** `gain` (output gain, −30..12 dB), `vibrato` (0..120 ct), `vibrato_rate`
+  (3.5..7.5 Hz), `breath` (2..22 cmH2O), `pressed`, `bright`, `breathy`, `rough`, `fry` (0..100 %),
+  `glide` (5..600 ms), `ring` (epilarynx narrowing, 0..100 %: Sing's Ring and Play's Twang),
+  `restart` (Restart Lyrics On Play), `mpe` (MPE).
+- **Play-mode mouth, tongue and throat (Settings v2):**
+  `rounding` (`1 − lipWidth`, 0..100 %, default 50 %), `lips_open` (`lipAp`, −0.3..2.2 cm, default 0.7),
+  `lip_protrude` (`lipProt`, −0.1..1.4 cm, default 0.2), `jaw` (0..2.4 cm, default 0.6),
+  `tongue_x` (`tbX`, 1.0..4.8 cm, default 2.9), `tongue_y` (`tbY`, 4.8..9.2 cm, default 6.85),
+  `tongue_root` (`root`, −0.9..0.9 cm, default 0.0), `tip_curl` (`ttCurl`, 0..100 %, default 0 %),
+  `soft_palate` (`velum`, −0.25..1.2 cm2, default −0.15 / Shut), `larynx` (−1.5..1.5 cm, default 0.0),
+  `false_folds` (`ventricular`, 0..100 %, default 0 %).
 
-Body isn't a host parameter: changing it rebuilds the airway and ends the sung notes.
+**Outside Play.** Sing and Speak keep a neutral base posture (`NEUTRAL`, `tip_free = true`) and
+Beatbox keeps `beat_ready(body)` so a Play posture or automation lane never fights planned gestures
+or leaves the soft palate open during oral consonants. `ring` (`epilarynx`) stays active in every
+mode because Sing exposes it as Ring and no gesture targets it.
+
+**Migration.** `Settings` is version 2. In `Plugin::filter_state`, a v1 state (or one missing
+`version`) migrates any mouth, tongue or throat values in `Settings.artic` into the new host
+parameters (clamped to each parameter's range, with `rounding = 1 − lipWidth`, and `epilarynx` into
+`ring` only when `ring` was absent), fills every missing new parameter with its neutral default so
+loading an old project into a modified instance resets to neutral, strips those 12 keys from
+`Settings.artic`, and bumps `version` to 2.
+
+Everything else is one `#[persist]` JSON field, `Settings`: lyrics, body, mode, pinned tongue tip
+(`artic` holds only `ttX`/`ttY`, paired with `tip_free`), voiced, the Play-mode pitch (`f0`), the
+start syllable, speech, beat, and `version`. nih-plug restores it before `initialize`, which
+rebuilds `Core` from it, clears `Pending` and bumps the state revision. The cursor, held notes and
+Play's Breathe hold aren't saved.
+
+Body isn't a host parameter: changing it rebuilds the airway and ends the sung notes. Play's pitch
+(`f0`) stays in `Settings` rather than as a host parameter because MIDI notes and pitch bend
+already drive pitch in Play mode (and body switches reset `f0` to `default_f0(body)`). Tongue tip
+`ttX`/`ttY` stay in `Settings` alongside `tip_free` because they have no effect while `tip_free` is
+true (the default and what every vowel-map drag sets).
 
 ## The bridge
 
@@ -459,9 +486,9 @@ a peak limiter at -1 dBFS (instant attack, 50 ms release). It changes nothing th
 except the 50 ms or so after a peak it turned down, while it lets go.
 
 **State.** `Settings` gains `speech { text, ipa, rate, startLine }` and `beat { steps, bpm, swing,
-preset, mic, follow }`, each with defaults, so older projects load. `playing` isn't saved. Entering
-Beatbox sets the ready posture as the website does. Rust does that as part of the mode command, under
-one transaction and in one `Pending` edit, so neither a held note nor a restore can separate them.
+preset, mic, follow }`, each with defaults, so older projects load. `playing` isn't saved. In
+Beatbox `Core::apply_artic` applies `beat_ready(body)` on the audio thread as part of the mode
+(and body) change, without overwriting Play's host parameters or `Settings.artic`.
 
 ## Releases
 
