@@ -748,22 +748,24 @@ impl Core {
         if self.mode == Mode::Beatbox { (BEAT_LATENCY * self.engine.sample_rate).round() as u32 } else { 0 }
     }
 
-    /// Pitch glide time constants `(source_glide, score_glide)` for the current mode and Sing state.
-    fn glide_times(&self) -> (f64, f64) {
+    /// Pitch glide time constants `(source_glide, score_glide, bend_glide)` for the current mode
+    /// and Sing state.
+    fn glide_times(&self) -> (f64, f64, Option<f64>) {
         match self.mode {
             Mode::Sing if self.sing_gliding => {
                 let g = (self.params.glide as f64).max(SCORE_GLIDE);
-                (g.max(DEFAULT_SOURCE.glide), g)
+                (g.max(DEFAULT_SOURCE.glide), g, Some(SCORE_GLIDE))
             }
-            Mode::Sing => (DEFAULT_SOURCE.glide, SCORE_GLIDE),
-            Mode::Play => (self.params.glide as f64, SCORE_GLIDE),
-            Mode::Speak | Mode::Beatbox => (DEFAULT_SOURCE.glide, SCORE_GLIDE),
+            Mode::Sing => (DEFAULT_SOURCE.glide, SCORE_GLIDE, Some(SCORE_GLIDE)),
+            Mode::Play => (self.params.glide as f64, SCORE_GLIDE, None),
+            Mode::Speak | Mode::Beatbox => (DEFAULT_SOURCE.glide, SCORE_GLIDE, None),
         }
     }
 
     fn apply_glide(&mut self) {
-        let (source_glide, score_glide) = self.glide_times();
+        let (source_glide, score_glide, bend_glide) = self.glide_times();
         self.engine.set_score_glide(score_glide);
+        self.engine.set_bend_glide(bend_glide);
         self.engine.set_source(&SourcePatch { glide: Some(source_glide), ..Default::default() });
     }
 
@@ -775,8 +777,9 @@ impl Core {
         }
         // while singing, the notes' own gestures carry the vibrato: a base depth would shake the onset
         let depth = if self.mode == Mode::Play { p.vibrato as f64 } else { 0.0 };
-        let (source_glide, score_glide) = self.glide_times();
+        let (source_glide, score_glide, bend_glide) = self.glide_times();
         self.engine.set_score_glide(score_glide);
+        self.engine.set_bend_glide(bend_glide);
         // the Breath and Bright dials glide, with the pressure and slide on them (`render`)
         self.engine.set_source(&SourcePatch {
             vibrato_depth: Some(depth),
@@ -922,7 +925,11 @@ impl Core {
             Mode::Sing => {
                 let was = self.singer.sounding_note();
                 self.singer.note_off(&mut self.engine, midi);
-                if self.singer.sounding_note().is_some() && self.singer.sounding_note() != was {
+                let now = self.singer.sounding_note();
+                if now.is_none() {
+                    self.sing_gliding = false;
+                    self.apply_glide();
+                } else if now != was {
                     self.sing_gliding = true;
                     self.apply_glide();
                 }

@@ -257,10 +257,13 @@ pub struct HumanVoice {
     pub max_penetration: f64,
     /// pitch bend (ratio), on top of whatever sets the pitch
     pub bend: f64,
-    /// smoothed pitch bend ratio (moves at 30 ms for scored voices, `source.glide` otherwise)
+    /// smoothed pitch bend ratio
     pub(crate) bend_sm: f64,
     /// pitch glide time constant while a score controls pitch (s), floored at [`SCORE_GLIDE`]
     pub score_glide: f64,
+    /// optional pitch-bend glide time constant override (s); `None` uses [`SCORE_GLIDE`] while a
+    /// score controls pitch and `source.glide` otherwise
+    pub bend_glide: Option<f64>,
 }
 
 /// How many times the airway is oversampled at this output rate: the smallest factor that puts
@@ -328,6 +331,7 @@ impl HumanVoice {
             bend: 1.0,
             bend_sm: 1.0,
             score_glide: SCORE_GLIDE,
+            bend_glide: None,
         };
         let x = v.artic.x;
         v.airway.apply(&x, 0.0);
@@ -602,11 +606,16 @@ impl HumanVoice {
         // vocal effort follows the pressure actually applied: a harder breath (a louder sung note)
         // gives wider, sharper-closing pulses, as in real phonation, not just more flow
         self.glottis.params.effort = effort_at(self.source.pressure * self.gate);
-        // pitch glide: scored note pitch uses score_glide (floored at 30 ms) while bends stay at
-        // 30 ms whenever scored or gliding in Sing; unscored pitch and bends follow source.glide
+        // pitch glide: scored note pitch uses score_glide (floored at 30 ms) while unscored pitch
+        // follows source.glide; pitch bend uses bend_glide if set, else 30 ms when scored and
+        // source.glide otherwise
         let g = if self.score_f0.is_some() { js_max(SCORE_GLIDE, self.score_glide) } else { js_max(0.002, self.source.glide) };
         self.f0 *= pow(f0_target / self.f0, 1.0 - exp(-dt / g));
-        let gb = if self.score_f0.is_some() || self.score_glide > SCORE_GLIDE { SCORE_GLIDE } else { js_max(0.002, self.source.glide) };
+        let gb = match self.bend_glide {
+            Some(b) => js_max(0.002, b),
+            None if self.score_f0.is_some() => SCORE_GLIDE,
+            None => js_max(0.002, self.source.glide),
+        };
         if self.bend != 1.0 || self.bend_sm != 1.0 {
             self.bend_sm *= pow(self.bend / self.bend_sm, 1.0 - exp(-dt / gb));
         }
