@@ -614,6 +614,9 @@ pub struct Core {
     /// samples): a slide in it is where the finger landed, not a move
     slide_landing: [usize; 16],
     landing: usize,
+    /// bit mask of channels whose current note inherited a non-centered bend from an earlier note
+    /// (so an initial reset back to center arriving later in a large VST3 block stays on 30 ms)
+    carried_bend: u16,
     /// the last bend from any channel: the wheel when MPE is off
     last_bend: f32,
     /// the channel each key last started on (the on-screen keys: 0)
@@ -699,6 +702,7 @@ impl Core {
             slide_origin: [0.5; 16],
             slide_landing: [0; 16],
             landing: (SLIDE_LANDING * sample_rate) as usize,
+            carried_bend: 0,
             last_bend: 0.5,
             note_channel: [0; 128],
             last_on: None,
@@ -858,6 +862,11 @@ impl Core {
         self.note_channel[midi as usize] = channel;
         self.slide_origin[ch] = self.slide[ch];
         self.slide_landing[ch] = self.landing;
+        if channel != 0 && (self.bend[ch] - 0.5).abs() >= 0.01 {
+            self.carried_bend |= 1 << ch;
+        } else {
+            self.carried_bend &= !(1 << ch);
+        }
         // a controller needn't send a closing zero
         self.key_pressure[midi as usize] = 0.0;
         self.last_on = Some(midi);
@@ -877,6 +886,7 @@ impl Core {
     fn clear_expression(&mut self) {
         self.bend = [0.5; 16];
         self.last_bend = 0.5;
+        self.carried_bend = 0;
         self.pressure = [0.0; 16];
         self.slide = [0.5; 16];
         self.slide_origin = [0.5; 16];
@@ -894,7 +904,11 @@ impl Core {
         self.presses = self.presses.wrapping_add(1);
         match self.mode {
             Mode::Sing => {
-                self.sing_gliding = self.singer.sounding_note().is_some();
+                match self.singer.sounding_note() {
+                    Some(prev) if prev != midi => self.sing_gliding = true,
+                    Some(_) => {}
+                    None => self.sing_gliding = false,
+                }
                 self.apply_glide();
                 self.singer.note_on(&mut self.engine, midi, velocity);
             }
@@ -1308,14 +1322,20 @@ impl Core {
             Event::AllOff => self.stop_notes(),
             Event::Bend { channel, value } => {
                 let ch = (channel & 15) as usize;
-                let changed = self.bend[ch] != value || (!self.params.mpe && self.last_bend != value);
+                let changed = if self.params.mpe { self.bend[ch] != value } else { self.last_bend != value };
+                let was_carried = self.carried_bend & (1 << ch) != 0;
+                self.carried_bend &= !(1 << ch);
                 self.bend[ch] = value;
                 self.last_bend = value;
+                let expr_ch = self.expr_channel as usize;
+                let carried_reset = was_carried && self.params.mpe && ch != 0 && (value - 0.5).abs() < 0.01;
                 if changed
                     && self.mode == Mode::Sing
-                    && (self.singer.sounding_note().is_some() || self.engine.voice().gate > 0.0)
-                    && (!self.params.mpe || ch == 0 || ch == self.expr_channel as usize)
-                    && self.slide_landing[self.expr_channel as usize] == 0
+                    && !self.sing_gliding
+                    && (!self.params.mpe || ch == 0 || ch == expr_ch)
+                    && self.slide_landing[expr_ch] == 0
+                    && !carried_reset
+                    && self.engine.voice().score_f0_settled()
                 {
                     self.sing_gliding = true;
                     self.apply_glide();

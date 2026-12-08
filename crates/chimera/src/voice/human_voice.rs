@@ -381,6 +381,13 @@ impl HumanVoice {
         self.gate_target = clamp(level, 0.0, 1.5);
     }
 
+    /// Whether the voice's pitch has settled onto an active score target (within ~50 cents).
+    pub fn score_f0_settled(&self) -> bool {
+        let Some(target) = self.score_f0 else { return false };
+        let goal = target * self.bend;
+        goal > 0.0 && (self.f0 / goal - 1.0).abs() < 0.03
+    }
+
     fn apply_source(&mut self) {
         let s = self.source;
         let g = &mut self.glottis.params;
