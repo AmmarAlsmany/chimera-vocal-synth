@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use chimera::anatomy::human::{ArticKey, NEUTRAL};
 use chimera::phonetics::english::EnglishG2P;
-use chimera::voice::human_voice::DEFAULT_SOURCE;
+use chimera::voice::human_voice::{DEFAULT_SOURCE, SCORE_GLIDE};
 use nih_plug::params::persist::PersistentField;
 use nih_plug::prelude::*;
 use nih_plug::wrapper::state::ParamValue;
@@ -245,7 +245,7 @@ impl ChimeraParams {
             breathy: percent("Breathy", s.breathiness),
             rough: percent("Rough", s.roughness),
             fry: percent("Fry", s.fry),
-            glide: FloatParam::new("Glide", s.glide as f32, FloatRange::Skewed { min: 0.005, max: 0.6, factor: FloatRange::skew_factor(-2.0) }).with_unit(" ms").with_value_to_string(Arc::new(|v| format!("{:.0}", v * 1000.0))).with_string_to_value(Arc::new(|t| t.trim().trim_end_matches("ms").trim().parse::<f32>().ok().map(|v| v / 1000.0))),
+            glide: FloatParam::new("Glide", SCORE_GLIDE as f32, FloatRange::Skewed { min: 0.005, max: 0.6, factor: FloatRange::skew_factor(-2.0) }).with_unit(" ms").with_value_to_string(Arc::new(|v| format!("{:.0}", v * 1000.0))).with_string_to_value(Arc::new(|t| t.trim().trim_end_matches("ms").trim().parse::<f32>().ok().map(|v| v / 1000.0))),
             ring: percent("Ring", NEUTRAL.epilarynx),
             restart: BoolParam::new("Restart Lyrics On Play", true),
             mpe: BoolParam::new("MPE", true),

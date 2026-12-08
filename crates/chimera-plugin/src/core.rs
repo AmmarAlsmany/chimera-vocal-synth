@@ -17,7 +17,7 @@ use chimera::phonetics::Syllable;
 use chimera::phonetics::beatbox::{BEAT_PRESETS, BeatStep, beat_ready, parse_beat};
 use chimera::phonetics::sing::LiveSyllable;
 use chimera::phonetics::syllables::lyrics_to_syllables;
-use chimera::voice::human_voice::{DEFAULT_SOURCE, HumanVoice, SourcePatch, TELE_LABELS, VoiceTelemetry};
+use chimera::voice::human_voice::{DEFAULT_SOURCE, HumanVoice, SCORE_GLIDE, SourcePatch, TELE_LABELS, VoiceTelemetry};
 use serde::{Deserialize, Serialize};
 
 use crate::close_mic::CloseMic;
@@ -297,7 +297,7 @@ impl Default for VoiceParams {
             breathy: s.breathiness as f32,
             rough: s.roughness as f32,
             fry: s.fry as f32,
-            glide: s.glide as f32,
+            glide: SCORE_GLIDE as f32,
             ring: NEUTRAL.epilarynx as f32,
             restart: true,
             mpe: true,
@@ -705,6 +705,20 @@ impl Shared {
     }
 }
 
+/// Sing mode's note-to-note glide state, driven purely by key presses and releases.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SingGlide {
+    /// Detached note or silence: 30 ms scored, 60 ms unscored.
+    Off,
+    /// Key held after a note-to-note move (legato, held melisma, or key-release fallback):
+    /// follows the Glide parameter (30 ms floor; 60 ms floor during unscored consonant gaps).
+    Active,
+    /// Every key released from `Active`: finishes any in-flight scored release/coda at the
+    /// latched glide time constant while unscored rest recovery uses 60 ms and rest automation
+    /// does not affect either.
+    Tail(f64),
+}
+
 pub struct Core {
     engine: Engine,
     singer: Singer,
@@ -717,6 +731,8 @@ pub struct Core {
     tip_free: bool,
     /// keys down in Play, oldest first
     play_keys: Vec<u8>,
+    /// Sing's note-to-note glide state
+    sing_glide: SingGlide,
     /// keys down per owner, as bit masks: a pitch lifts when its last owner lets go
     host_keys: u128,
     ui_keys: u128,
@@ -811,6 +827,7 @@ impl Core {
             hold: false,
             tip_free: settings.tip_free,
             play_keys: Vec::with_capacity(128),
+            sing_glide: SingGlide::Off,
             host_keys: 0,
             ui_keys: 0,
             start_syllable: settings.start_syllable,
@@ -884,6 +901,30 @@ impl Core {
         if self.mode == Mode::Beatbox { (BEAT_LATENCY * self.engine.sample_rate).round() as u32 } else { 0 }
     }
 
+    /// Pitch glide time constants `(source_glide, score_glide, bend_glide)` for the current mode
+    /// and Sing state.
+    fn glide_times(&self) -> (f64, f64, Option<f64>) {
+        match self.mode {
+            Mode::Sing => match self.sing_glide {
+                SingGlide::Active => {
+                    let g = (self.params.glide as f64).max(SCORE_GLIDE);
+                    (g.max(DEFAULT_SOURCE.glide), g, Some(SCORE_GLIDE))
+                }
+                SingGlide::Tail(g) => (DEFAULT_SOURCE.glide, g, Some(SCORE_GLIDE)),
+                SingGlide::Off => (DEFAULT_SOURCE.glide, SCORE_GLIDE, Some(SCORE_GLIDE)),
+            },
+            Mode::Play => (self.params.glide as f64, SCORE_GLIDE, None),
+            Mode::Speak | Mode::Beatbox => (DEFAULT_SOURCE.glide, SCORE_GLIDE, None),
+        }
+    }
+
+    fn apply_glide(&mut self) {
+        let (source_glide, score_glide, bend_glide) = self.glide_times();
+        self.engine.set_score_glide(score_glide);
+        self.engine.set_bend_glide(bend_glide);
+        self.engine.set_source(&SourcePatch { glide: Some(source_glide), ..Default::default() });
+    }
+
     fn apply_params(&mut self) {
         self.apply_params_with_snap(false);
     }
@@ -896,6 +937,9 @@ impl Core {
         }
         // while singing, the notes' own gestures carry the vibrato: a base depth would shake the onset
         let depth = if self.mode == Mode::Play { p.vibrato as f64 } else { 0.0 };
+        let (source_glide, score_glide, bend_glide) = self.glide_times();
+        self.engine.set_score_glide(score_glide);
+        self.engine.set_bend_glide(bend_glide);
         // the Breath and Bright dials glide, with the pressure and slide on them (`render`)
         self.engine.set_source(&SourcePatch {
             vibrato_depth: Some(depth),
@@ -904,7 +948,7 @@ impl Core {
             breathiness: Some(p.breathy as f64),
             roughness: Some(p.rough as f64),
             fry: Some(p.fry as f64),
-            glide: Some(p.glide as f64),
+            glide: Some(source_glide),
             ..Default::default()
         });
         self.apply_artic(snap);
@@ -1080,7 +1124,15 @@ impl Core {
     fn press(&mut self, midi: u8, velocity: f64) {
         self.presses = self.presses.wrapping_add(1);
         match self.mode {
-            Mode::Sing => self.singer.note_on(&mut self.engine, midi, velocity),
+            Mode::Sing => {
+                match self.singer.sounding_note() {
+                    Some(prev) if prev != midi => self.sing_glide = SingGlide::Active,
+                    Some(_) => {}
+                    None => self.sing_glide = SingGlide::Off,
+                }
+                self.apply_glide();
+                self.singer.note_on(&mut self.engine, midi, velocity);
+            }
             Mode::Play => {
                 self.play_keys.retain(|&k| k != midi);
                 self.play_keys.push(midi);
@@ -1098,7 +1150,20 @@ impl Core {
 
     fn lift(&mut self, midi: u8) {
         match self.mode {
-            Mode::Sing => self.singer.note_off(&mut self.engine, midi),
+            Mode::Sing => {
+                let was = self.singer.sounding_note();
+                self.singer.note_off(&mut self.engine, midi);
+                let now = self.singer.sounding_note();
+                if now.is_none() {
+                    if matches!(self.sing_glide, SingGlide::Active) {
+                        self.sing_glide = SingGlide::Tail((self.params.glide as f64).max(SCORE_GLIDE));
+                        self.apply_glide();
+                    }
+                } else if now != was {
+                    self.sing_glide = SingGlide::Active;
+                    self.apply_glide();
+                }
+            }
             // a line is a one-shot: it ends by itself, or when the next one cuts it
             Mode::Speak => {}
             Mode::Beatbox => {}
@@ -1116,6 +1181,8 @@ impl Core {
     /// Stop everything the keys are doing.
     fn stop_notes(&mut self) {
         self.singer.stop_all(&mut self.engine);
+        self.sing_glide = SingGlide::Off;
+        self.apply_glide();
         self.play_keys.clear();
         self.host_keys = 0;
         self.ui_keys = 0;
