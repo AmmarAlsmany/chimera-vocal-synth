@@ -381,16 +381,6 @@ impl HumanVoice {
         self.gate_target = clamp(level, 0.0, 1.5);
     }
 
-    /// Jump the voice's instantaneous pitch to `hz * self.bend`, so a fresh note starting from
-    /// silence does not glide in from an unrelated resting pitch.
-    pub fn snap_f0(&mut self, hz: f64) {
-        let target = hz * self.bend;
-        if target.is_finite() && target > 0.0 {
-            self.f0 = target;
-            self.glottis.params.f0 = target;
-        }
-    }
-
     fn apply_source(&mut self) {
         let s = self.source;
         let g = &mut self.glottis.params;

@@ -148,11 +148,6 @@ impl Engine {
         self.voice.score_glide = seconds;
     }
 
-    /// Jump the voice's instantaneous pitch to `hz` (with the current bend applied).
-    pub fn snap_f0(&mut self, hz: f64) {
-        self.voice.snap_f0(hz);
-    }
-
     pub fn set_gate(&mut self, level: f64) {
         self.gate_level = level;
         self.voice.set_gate(level);

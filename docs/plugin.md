@@ -208,9 +208,9 @@ Pressure and brightness (the Breath and Bright dials included) glide to a new va
 time constant, so a controller's steps aren't heard. Pitch moves follow the Glide parameter (default
 30 ms, range 5–600 ms) per mode:
 
-- **Sing:** legato note changes, melismas, key-release fallbacks and pitch bends glide with Glide,
-  floored at 30 ms; a fresh note from silence starts on pitch rather than sliding in from an
-  unrelated resting pitch.
+- **Sing:** legato note changes (overlapping keys), melismas, key-release fallbacks and pitch bends
+  after the 50 ms note-landing window glide with Glide, floored at 30 ms; detached notes and bends
+  during the landing window use the fixed 30 ms time constant.
 - **Play:** note changes and pitch bends glide across the full 5–600 ms range.
 - **Speak and Beatbox:** Glide has no effect (scored pitch contours and hums stay at their fixed
   30 ms time constant).

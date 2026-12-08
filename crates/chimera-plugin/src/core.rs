@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, 
 use chimera::anatomy::human::{ArticKey, ArticPatch, BodyMix};
 use chimera::control::score::{Gesture, Label};
 use chimera::control::singer::{Singer, syllables_from};
-use chimera::engine::{Engine, SUB_BLOCK, default_f0};
+use chimera::engine::{Engine, SUB_BLOCK};
 use chimera::math::{exp, midi_to_hz, pow};
 use chimera::phonetics::Syllable;
 use chimera::phonetics::beatbox::{BEAT_PRESETS, BeatStep, parse_beat};
@@ -578,9 +578,9 @@ pub struct Core {
     hold: bool,
     /// keys down in Play, oldest first
     play_keys: Vec<u8>,
-    /// the Play-mode pitch (Hz): Sing moves `source.f0` to the sounding note so silence and
-    /// consonant gaps don't pull the voice back to a resting pitch, and leaving Sing restores this
-    play_f0: f64,
+    /// in Sing, whether the current pitch move should use the Glide parameter (legato, melisma,
+    /// key-release fallback, or bend after landing) rather than the fixed 30 ms detached-note onset
+    sing_gliding: bool,
     /// keys down per owner, as bit masks: a pitch lifts when its last owner lets go
     host_keys: u128,
     ui_keys: u128,
@@ -674,7 +674,7 @@ impl Core {
             params,
             hold: false,
             play_keys: Vec::with_capacity(128),
-            play_f0: settings.f0,
+            sing_gliding: false,
             host_keys: 0,
             ui_keys: 0,
             start_syllable: settings.start_syllable,
@@ -748,6 +748,25 @@ impl Core {
         if self.mode == Mode::Beatbox { (BEAT_LATENCY * self.engine.sample_rate).round() as u32 } else { 0 }
     }
 
+    /// Pitch glide time constants `(source_glide, score_glide)` for the current mode and Sing state.
+    fn glide_times(&self) -> (f64, f64) {
+        match self.mode {
+            Mode::Sing if self.sing_gliding => {
+                let g = (self.params.glide as f64).max(SCORE_GLIDE);
+                (g.max(DEFAULT_SOURCE.glide), g)
+            }
+            Mode::Sing => (DEFAULT_SOURCE.glide, SCORE_GLIDE),
+            Mode::Play => (self.params.glide as f64, SCORE_GLIDE),
+            Mode::Speak | Mode::Beatbox => (DEFAULT_SOURCE.glide, SCORE_GLIDE),
+        }
+    }
+
+    fn apply_glide(&mut self) {
+        let (source_glide, score_glide) = self.glide_times();
+        self.engine.set_score_glide(score_glide);
+        self.engine.set_source(&SourcePatch { glide: Some(source_glide), ..Default::default() });
+    }
+
     fn apply_params(&mut self) {
         let p = self.params;
         if self.singer.vibrato != p.vibrato as f64 {
@@ -756,14 +775,7 @@ impl Core {
         }
         // while singing, the notes' own gestures carry the vibrato: a base depth would shake the onset
         let depth = if self.mode == Mode::Play { p.vibrato as f64 } else { 0.0 };
-        let (source_glide, score_glide) = match self.mode {
-            Mode::Sing => {
-                let g = (p.glide as f64).max(SCORE_GLIDE);
-                (g, g)
-            }
-            Mode::Play => (p.glide as f64, SCORE_GLIDE),
-            Mode::Speak | Mode::Beatbox => (DEFAULT_SOURCE.glide, SCORE_GLIDE),
-        };
+        let (source_glide, score_glide) = self.glide_times();
         self.engine.set_score_glide(score_glide);
         // the Breath and Bright dials glide, with the pressure and slide on them (`render`)
         self.engine.set_source(&SourcePatch {
@@ -878,26 +890,18 @@ impl Core {
         self.engine.set_gate(if on { 1.0 } else { 0.0 });
     }
 
-    /// Whether a Sing note starting now comes from silence and should jump to its pitch instead of
-    /// gliding in from an earlier resting pitch.
-    fn should_snap_sing(&self) -> bool {
-        let v = self.engine.voice();
-        self.mode == Mode::Sing && self.singer.sounding_note().is_none() && v.gate < 0.05 && v.glottis.voicing < 0.01
-    }
-
     fn press(&mut self, midi: u8, velocity: f64) {
         self.presses = self.presses.wrapping_add(1);
         match self.mode {
             Mode::Sing => {
-                self.engine.set_source(&SourcePatch::f0(midi_to_hz(midi as f64)));
+                self.sing_gliding = self.singer.sounding_note().is_some();
+                self.apply_glide();
                 self.singer.note_on(&mut self.engine, midi, velocity);
             }
             Mode::Play => {
                 self.play_keys.retain(|&k| k != midi);
                 self.play_keys.push(midi);
-                let hz = midi_to_hz(midi as f64);
-                self.play_f0 = hz;
-                self.engine.set_source(&SourcePatch::f0(hz));
+                self.engine.set_source(&SourcePatch::f0(midi_to_hz(midi as f64)));
                 self.update_gate();
             }
             Mode::Speak => {
@@ -912,9 +916,11 @@ impl Core {
     fn lift(&mut self, midi: u8) {
         match self.mode {
             Mode::Sing => {
+                let was = self.singer.sounding_note();
                 self.singer.note_off(&mut self.engine, midi);
-                if let Some(m) = self.singer.sounding_note() {
-                    self.engine.set_source(&SourcePatch::f0(midi_to_hz(m as f64)));
+                if self.singer.sounding_note().is_some() && self.singer.sounding_note() != was {
+                    self.sing_gliding = true;
+                    self.apply_glide();
                 }
             }
             // a line is a one-shot: it ends by itself, or when the next one cuts it
@@ -924,9 +930,7 @@ impl Core {
                 self.play_keys.retain(|&k| k != midi);
                 // fall back to the most recent note still held (legato)
                 if let Some(&last) = self.play_keys.last() {
-                    let hz = midi_to_hz(last as f64);
-                    self.play_f0 = hz;
-                    self.engine.set_source(&SourcePatch::f0(hz));
+                    self.engine.set_source(&SourcePatch::f0(midi_to_hz(last as f64)));
                 }
                 self.update_gate();
             }
@@ -936,6 +940,8 @@ impl Core {
     /// Stop everything the keys are doing.
     fn stop_notes(&mut self) {
         self.singer.stop_all(&mut self.engine);
+        self.sing_gliding = false;
+        self.apply_glide();
         self.play_keys.clear();
         self.host_keys = 0;
         self.ui_keys = 0;
@@ -1104,7 +1110,6 @@ impl Core {
             self.stop_notes();
             self.engine.install_voice(&mut voice, body);
             self.singer.body = body;
-            self.play_f0 = default_f0(body);
             p.retired_voice = Some(voice);
         }
         if let Some(syllables) = p.syllables.take() {
@@ -1121,32 +1126,20 @@ impl Core {
         if let Some(mode) = p.mode.take()
             && mode != self.mode
         {
-            let was = self.mode;
             self.stop_notes();
-            if was == Mode::Beatbox {
+            if self.mode == Mode::Beatbox {
                 self.stop_following();
                 self.engine.set_beat_playing(false);
                 // a pad's hit may still be on its way, with no sequencer to have cancelled it
                 self.engine.stop_speech();
             }
             self.mode = mode;
-            if was == Mode::Sing {
-                self.engine.set_source(&SourcePatch::f0(self.play_f0));
-            }
             self.hold = false;
             self.update_gate();
             self.apply_params();
         }
         if p.source != SourcePatch::default() {
-            if let Some(f0) = p.source.f0 {
-                self.play_f0 = f0;
-            }
-            if self.mode == Mode::Sing {
-                p.source.f0 = None;
-            }
-            if p.source != SourcePatch::default() {
-                self.engine.set_source(&p.source);
-            }
+            self.engine.set_source(&p.source);
             p.source = SourcePatch::default();
         }
         if !p.artic.is_empty() || p.tip_free.is_some() {
@@ -1233,14 +1226,10 @@ impl Core {
                 continue;
             }
             let bit = 1u128 << (n.midi & 127);
-            let mut snap = None;
             if n.on {
                 self.ui_keys |= bit;
                 // a key the host already holds stays the host's note, on its channel
                 if self.host_keys & bit == 0 {
-                    if self.should_snap_sing() {
-                        snap = Some(midi_to_hz((n.midi & 127) as f64));
-                    }
                     self.note_started(n.midi & 127, 0);
                     self.press(n.midi & 127, n.velocity);
                 }
@@ -1252,9 +1241,6 @@ impl Core {
                 }
             }
             self.follow_expression();
-            if let Some(hz) = snap {
-                self.engine.snap_f0(hz);
-            }
         }
     }
 
@@ -1291,7 +1277,6 @@ impl Core {
             Event::NoteOn { midi, velocity, channel } => {
                 let midi = midi & 127;
                 let bit = 1u128 << midi;
-                let mut snap = None;
                 if self.mode == Mode::Beatbox {
                     self.note_started(midi, channel & 15);
                     self.beat_key(Owner::Host, midi, velocity, true);
@@ -1299,17 +1284,11 @@ impl Core {
                     self.host_keys |= bit;
                     // a repeat from the same owner is a new note; a key the UI already holds isn't
                     if self.ui_keys & bit == 0 {
-                        if self.should_snap_sing() {
-                            snap = Some(midi_to_hz(midi as f64));
-                        }
                         self.note_started(midi, channel & 15);
                         self.press(midi, velocity);
                     }
                 }
                 self.follow_expression();
-                if let Some(hz) = snap {
-                    self.engine.snap_f0(hz);
-                }
             }
             Event::NoteOff { midi } => {
                 let midi = midi & 127;
@@ -1328,8 +1307,19 @@ impl Core {
             // not a controller reset: the wheel stays where it is
             Event::AllOff => self.stop_notes(),
             Event::Bend { channel, value } => {
-                self.bend[(channel & 15) as usize] = value;
+                let ch = (channel & 15) as usize;
+                let changed = self.bend[ch] != value || (!self.params.mpe && self.last_bend != value);
+                self.bend[ch] = value;
                 self.last_bend = value;
+                if changed
+                    && self.mode == Mode::Sing
+                    && (self.singer.sounding_note().is_some() || self.engine.voice().gate > 0.0)
+                    && (!self.params.mpe || ch == 0 || ch == self.expr_channel as usize)
+                    && self.slide_landing[self.expr_channel as usize] == 0
+                {
+                    self.sing_gliding = true;
+                    self.apply_glide();
+                }
                 self.update_bend();
             }
             Event::Pressure { channel, value } => {
@@ -1430,9 +1420,6 @@ impl Core {
         self.clear_expression();
         self.singer.set_cursor(self.start_syllable);
         self.speech_cursor = self.speech_start;
-        if self.mode == Mode::Sing {
-            self.engine.set_source(&SourcePatch::f0(self.play_f0));
-        }
         self.transport = Transport::default();
     }
 }
