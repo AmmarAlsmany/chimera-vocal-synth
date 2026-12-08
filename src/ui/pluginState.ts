@@ -3,8 +3,8 @@
  * polling (docs/plugin.md, "One owner for each value"). Only the plugin's editor imports this.
  */
 import { engine } from "../audio/AudioEngine.ts";
-import { ARTIC_PARAMS, SOURCE_PARAMS, clipboardShortcuts, dbToVolume, gestureOpen, setRevision } from "../audio/pluginBridge.ts";
-import type { BeatStep, BodyMix, HumanArtic, Syllable, VoiceSource } from "../wasm/engine.ts";
+import { ARTIC_PARAMS, SOURCE_PARAMS, clipboardShortcuts, dbToVolume, gestureOpen, setRevision, type ArticParamMap } from "../audio/pluginBridge.ts";
+import { restTip, type ArticKey, type BeatStep, type BodyMix, type HumanArtic, type Syllable, type VoiceSource } from "../wasm/engine.ts";
 import { TELE_LABELS, decodeTelemetry } from "../worklet/telemetry.ts";
 import { clearPluginNotes, followPluginNote, roll, useSing } from "./singing.ts";
 import { followSpoken, useSpeech } from "./speech.ts";
@@ -78,7 +78,14 @@ function adopt(s: Snapshot): void {
   const source = { ...initial.source, f0: s.settings.f0, voiced: s.settings.voiced } as VoiceSource;
   for (const [key, id] of Object.entries(SOURCE_PARAMS)) (source as unknown as Params)[key] = s.params[id];
   const artic = { ...initial.artic, ...s.settings.artic } as HumanArtic;
-  for (const [key, id] of Object.entries(ARTIC_PARAMS)) (artic as unknown as Params)[key] = s.params[id];
+  for (const [key, map] of Object.entries(ARTIC_PARAMS) as [ArticKey, ArticParamMap][]) {
+    if (s.params[map.id] !== undefined) artic[key] = map.fromParam(s.params[map.id]);
+  }
+  if (s.settings.tipFree) {
+    const tip = restTip(artic.jaw, artic.tbX, artic.tbY);
+    artic.ttX = tip.x;
+    artic.ttY = tip.y;
+  }
   const { mic, ...beat } = s.settings.beat;
   useStore.setState({ started: true, mode: s.settings.mode, body: s.settings.body, source, artic, tipFree: s.settings.tipFree, volume: dbToVolume(s.params.gain), hold: false, heldNotes: [], mic, beat: { ...beat, playing: false, following: false, hostBpm: 0 } });
   useSing.setState({ lyrics: s.settings.lyrics, syllables: s.syllables, cursor: s.cursor, vibrato: s.params.vibrato });
@@ -95,8 +102,11 @@ function followParams(p: Params): void {
     if (!gestureOpen(id) && p[id] !== (st.source as unknown as Params)[key]) (source ??= {} as Partial<VoiceSource>)[key as "fry"] = p[id];
   }
   let artic: Partial<HumanArtic> | null = null;
-  for (const [key, id] of Object.entries(ARTIC_PARAMS)) {
-    if (!gestureOpen(id) && p[id] !== (st.artic as unknown as Params)[key]) (artic ??= {} as Partial<HumanArtic>)[key as "epilarynx"] = p[id];
+  for (const [key, map] of Object.entries(ARTIC_PARAMS) as [ArticKey, ArticParamMap][]) {
+    const raw = p[map.id];
+    if (raw === undefined || gestureOpen(map.id)) continue;
+    const val = map.fromParam(raw);
+    if (val !== st.artic[key]) (artic ??= {} as Partial<HumanArtic>)[key] = val;
   }
   const volume = dbToVolume(p.gain);
   const patch: Partial<ReturnType<typeof useStore.getState>> = {};

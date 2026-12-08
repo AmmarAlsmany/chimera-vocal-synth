@@ -3,6 +3,7 @@
  * `window.ipc`, and which store values are host parameters. Inside the plugin the sound lives in
  * Rust and this page is a view of it. On the website none of this runs.
  */
+import type { ArticKey } from "../wasm/types.ts";
 import type { ToWorklet } from "../worklet/protocol.ts";
 
 declare global {
@@ -15,9 +16,30 @@ declare global {
 /** Whether this page is the plugin's editor. */
 export const inPlugin = typeof window !== "undefined" && window.ipc !== undefined;
 
+/** Mapping between an engine articulator key and its host parameter (Rounding is 1 − lipWidth). */
+export interface ArticParamMap {
+  id: string;
+  toParam: (v: number) => number;
+  fromParam: (v: number) => number;
+}
+const same = (id: string): ArticParamMap => ({ id, toParam: (v) => v, fromParam: (v) => v });
+
 /** The host parameter behind each voice setting. Every other setting is saved with the project. */
 export const SOURCE_PARAMS: Record<string, string> = { pressure: "breath", tension: "pressed", brightness: "bright", breathiness: "breathy", roughness: "rough", fry: "fry", glide: "glide", vibratoRate: "vibrato_rate", vibratoDepth: "vibrato" };
-export const ARTIC_PARAMS: Record<string, string> = { epilarynx: "ring" };
+export const ARTIC_PARAMS: Partial<Record<ArticKey, ArticParamMap>> = {
+  lipWidth: { id: "rounding", toParam: (v) => 1 - v, fromParam: (v) => 1 - v },
+  lipAp: same("lips_open"),
+  lipProt: same("lip_protrude"),
+  jaw: same("jaw"),
+  tbX: same("tongue_x"),
+  tbY: same("tongue_y"),
+  root: same("tongue_root"),
+  ttCurl: same("tip_curl"),
+  velum: same("soft_palate"),
+  larynx: same("larynx"),
+  epilarynx: same("ring"),
+  ventricular: same("false_folds"),
+};
 
 /** The output gain parameter's range (dB), which the top bar's 0..1 slider spans. */
 const GAIN_MIN = -30, GAIN_MAX = 12;
@@ -104,7 +126,8 @@ export function sendToPlugin(m: ToWorklet): void {
     case "artic": {
       const rest: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(m.values)) {
-        if (ARTIC_PARAMS[k]) setParam(ARTIC_PARAMS[k], v as number);
+        const map = ARTIC_PARAMS[k as ArticKey];
+        if (map) setParam(map.id, map.toParam(v as number));
         else rest[k] = v;
       }
       if (Object.keys(rest).length || m.tipFree !== undefined) ipc({ type: "artic", values: rest, tipFree: m.tipFree });
