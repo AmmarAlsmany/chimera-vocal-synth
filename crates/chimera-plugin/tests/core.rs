@@ -1519,10 +1519,11 @@ fn glide_slows_legato_sung_notes_and_melismas_but_not_bends() {
             let p = VoiceParams { vibrato: 0.0, glide, ..params() };
             if return_to_center {
                 // Pre-bend ch 2 on a brief note, release, let silence settle with bend still held.
-                let mut pre = vec![(0, on_ch(57, 2)), ((0.1 * FS) as usize, off(57))];
+                let mut pre = vec![(0, on_ch(57, 2))];
                 if with_bend {
                     pre.push((0, bend(2, 0.625)));
                 }
+                pre.push(((0.1 * FS) as usize, off(57)));
                 run_with(&mut c, &shared, &p, &pre, (0.4 * FS) as usize, |_| 256);
                 let mut evs = vec![(0, on_ch(57, 2))];
                 if with_bend {
