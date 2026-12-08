@@ -117,7 +117,7 @@ fn the_audio_threads_path_does_not_allocate() {
         });
         measured(&mut c, &params(), t, &mut buf, &[]);
         shared.ui_note(UiNote { midi: 60, velocity: 96.0, on: false });
-        // parameters moved, including Play-mode articulators
+        // parameters moved, including Play-mode articulators (tip, labiodental, lateral too)
         let moved = VoiceParams {
             breathy: 0.1 * round as f32,
             ring: 0.1 * round as f32,
@@ -126,6 +126,10 @@ fn the_audio_threads_path_does_not_allocate() {
             jaw: 0.4 + 0.3 * round as f32,
             tongue_x: 2.0 + 0.4 * round as f32,
             tongue_y: 6.0 + 0.4 * round as f32,
+            tongue_tip_x: 5.5 + 0.3 * round as f32,
+            tongue_tip_y: 8.0 + 0.4 * round as f32,
+            labiodental: 0.2 * round as f32,
+            lateral: 0.2 * round as f32,
             soft_palate: -0.15 + 0.2 * round as f32,
             larynx: -0.5 + 0.25 * round as f32,
             false_folds: 0.1 * round as f32,

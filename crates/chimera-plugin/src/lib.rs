@@ -5,13 +5,14 @@
 
 use std::io::Read;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LockResult, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Instant;
 
-use chimera::anatomy::human::NEUTRAL;
+use chimera::anatomy::human::{ArticPatch, NEUTRAL};
 use chimera::phonetics::english::EnglishG2P;
 use chimera::voice::human_voice::DEFAULT_SOURCE;
+use nih_plug::params::persist::PersistentField;
 use nih_plug::prelude::*;
 use nih_plug::wrapper::state::ParamValue;
 
@@ -25,7 +26,7 @@ mod editor;
 pub mod http;
 pub mod speech;
 
-use self::core::{ARTIC_PARAM_DEFS, BREATH_MAX, Core, Event, MIN_SAMPLE_RATE, Prepared, RING_PARAM_DEF, SETTINGS_VERSION, Settings, Shared, Transport, VoiceParams, strip_param_artics};
+use self::core::{BREATH_MAX, Core, Event, MIN_SAMPLE_RATE, Prepared, RING_PARAM_DEF, SETTINGS_VERSION, Settings, Shared, Transport, VoiceParams, artic_param_defs, default_tip};
 
 /// The pronouncing dictionary, parsed once (off the audio thread).
 pub fn g2p() -> &'static EnglishG2P {
@@ -41,6 +42,63 @@ pub fn g2p() -> &'static EnglishG2P {
     })
 }
 
+/// `Settings` persisted by nih-plug, paired with a lock-free `AtomicBool` for `tip_free`.
+///
+/// Moving `tongue_tip_x` or `tongue_tip_y` from a DAW automation lane can invoke the parameter's
+/// callback on the audio thread, where locking `RwLock<Settings>` is forbidden. Storing `tip_free`
+/// in an `AtomicBool` lets callbacks pin the tip wait-free while `PersistentField::map` and
+/// `/state` always read the live flag, and `PersistentField::set` (which nih-plug runs after
+/// restoring `state.params`) restores the project's saved `tip_free`.
+pub struct PersistedSettings {
+    inner: RwLock<Settings>,
+    tip_free: Arc<AtomicBool>,
+}
+
+impl PersistedSettings {
+    fn new(tip_free: Arc<AtomicBool>) -> Self {
+        Self { inner: RwLock::new(Settings::default()), tip_free }
+    }
+
+    pub fn read(&self) -> LockResult<RwLockReadGuard<'_, Settings>> {
+        self.inner.read()
+    }
+
+    pub fn write(&self) -> LockResult<RwLockWriteGuard<'_, Settings>> {
+        self.inner.write()
+    }
+
+    /// Snapshot of `Settings` with the live `tip_free` flag merged in.
+    pub fn read_snapshot(&self) -> Settings {
+        let mut s = self.inner.read().unwrap_or_else(|e| e.into_inner()).clone();
+        s.tip_free = self.tip_free.load(Ordering::Relaxed);
+        s
+    }
+
+    pub fn set_tip_free(&self, free: bool) {
+        self.tip_free.store(free, Ordering::Relaxed);
+    }
+
+    pub fn tip_free(&self) -> bool {
+        self.tip_free.load(Ordering::Relaxed)
+    }
+}
+
+impl PersistentField<'_, Settings> for PersistedSettings {
+    fn set(&self, new_value: Settings) {
+        let free = new_value.tip_free;
+        *self.inner.write().unwrap_or_else(|e| e.into_inner()) = new_value;
+        self.tip_free.store(free, Ordering::Relaxed);
+    }
+
+    fn map<F, R>(&self, f: F) -> R
+    where
+        F: Fn(&Settings) -> R,
+    {
+        let s = self.read_snapshot();
+        f(&s)
+    }
+}
+
 /// Build the instrument from the project, as the host activates or restores it. `None` below
 /// [`MIN_SAMPLE_RATE`].
 ///
@@ -49,7 +107,12 @@ pub fn g2p() -> &'static EnglishG2P {
 /// landing in between would be saved and shown but never reach the audio thread.
 pub fn rebuild(params: &ChimeraParams, shared: &Shared, voice: VoiceParams, fs: f64) -> Option<Core> {
     let _together = shared.transaction();
-    let settings = params.settings.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let settings = params.settings.read_snapshot();
+    // Snapshot the restored parameter values before `process` can drain any pre-restore editor
+    // events sitting in nih-plug's output queue.
+    // SAFETY: `params` outlives the map
+    let restored: Vec<(String, f32)> = params.param_map().into_iter().map(|(id, p, _)| (id, unsafe { p.unmodulated_plain_value() })).collect();
+    *shared.restored_params.lock().unwrap_or_else(|e| e.into_inner()) = restored;
     let prepared = Prepared::of(&settings, shared);
     shared.restart(fs);
     // below this the airway goes unstable: stay silent rather than refusing to activate, which
@@ -106,10 +169,18 @@ pub struct ChimeraParams {
     pub tongue_x: FloatParam,
     #[id = "tongue_y"]
     pub tongue_y: FloatParam,
+    #[id = "tongue_tip_x"]
+    pub tongue_tip_x: FloatParam,
+    #[id = "tongue_tip_y"]
+    pub tongue_tip_y: FloatParam,
     #[id = "tongue_root"]
     pub tongue_root: FloatParam,
     #[id = "tip_curl"]
     pub tip_curl: FloatParam,
+    #[id = "labiodental"]
+    pub labiodental: FloatParam,
+    #[id = "lateral"]
+    pub lateral: FloatParam,
     #[id = "soft_palate"]
     pub soft_palate: FloatParam,
     #[id = "larynx"]
@@ -117,21 +188,30 @@ pub struct ChimeraParams {
     #[id = "false_folds"]
     pub false_folds: FloatParam,
     #[persist = "settings"]
-    pub settings: RwLock<Settings>,
+    pub settings: PersistedSettings,
     /// the editor window's size (points)
     #[persist = "window"]
     pub window: RwLock<(u32, u32)>,
 }
 
+/// Parse a finite float, rejecting `NaN` and `±inf` (which serialize to JSON `null` and make saved
+/// projects unloadable).
+fn parse_finite(s: &str) -> Option<f32> {
+    s.trim().parse::<f32>().ok().filter(|x| x.is_finite())
+}
+
 fn percent(name: &str, default: f64) -> FloatParam {
-    FloatParam::new(name, default as f32, FloatRange::Linear { min: 0.0, max: 1.0 }).with_unit(" %").with_value_to_string(formatters::v2s_f32_percentage(0)).with_string_to_value(formatters::s2v_f32_percentage())
+    FloatParam::new(name, default as f32, FloatRange::Linear { min: 0.0, max: 1.0 })
+        .with_unit(" %")
+        .with_value_to_string(formatters::v2s_f32_percentage(0))
+        .with_string_to_value(Arc::new(|t| parse_finite(t.trim().trim_end_matches(&[' ', '%'])).map(|v| v / 100.0)))
 }
 
 fn cm(name: &str, default: f64, min: f32, max: f32, digits: usize) -> FloatParam {
     FloatParam::new(name, default as f32, FloatRange::Linear { min, max })
         .with_unit(" cm")
         .with_value_to_string(formatters::v2s_f32_rounded(digits))
-        .with_string_to_value(Arc::new(|t| t.trim().trim_end_matches("cm").trim().parse::<f32>().ok()))
+        .with_string_to_value(Arc::new(|t| parse_finite(t.trim().trim_end_matches("cm"))))
 }
 
 fn signed_cm(name: &str, default: f64, min: f32, max: f32) -> FloatParam {
@@ -147,12 +227,18 @@ fn signed_cm(name: &str, default: f64, min: f32, max: f32) -> FloatParam {
                 format!("{r:.1}")
             }
         }))
-        .with_string_to_value(Arc::new(|t| t.trim().trim_end_matches("cm").trim().parse::<f32>().ok()))
+        .with_string_to_value(Arc::new(|t| parse_finite(t.trim().trim_end_matches("cm"))))
 }
 
 impl Default for ChimeraParams {
     fn default() -> Self {
         let s = DEFAULT_SOURCE;
+        let (tx, ty) = default_tip();
+        let tip_free = Arc::new(AtomicBool::new(true));
+        let pin_tip = |tf: &Arc<AtomicBool>| {
+            let tf = tf.clone();
+            Arc::new(move |_: f32| tf.store(false, Ordering::Relaxed))
+        };
         Self {
             gain: FloatParam::new("Gain", 0.0, FloatRange::Linear { min: -30.0, max: 12.0 }).with_smoother(SmoothingStyle::Linear(20.0)).with_step_size(0.1).with_unit(" dB"),
             vibrato: FloatParam::new("Vibrato", 35.0, FloatRange::Linear { min: 0.0, max: 120.0 }).with_step_size(1.0).with_unit(" ct"),
@@ -168,14 +254,18 @@ impl Default for ChimeraParams {
             restart: BoolParam::new("Restart Lyrics On Play", true),
             mpe: BoolParam::new("MPE", true),
             rounding: percent("Rounding", 1.0 - NEUTRAL.lip_width),
-            lips_open: cm("Lips Open", NEUTRAL.lip_ap, -0.3, 2.2, 1),
-            lip_protrude: cm("Lip Protrude", NEUTRAL.lip_prot, -0.1, 1.4, 1),
-            jaw: cm("Jaw", NEUTRAL.jaw, 0.0, 2.4, 1),
+            lips_open: cm("Lips Open", NEUTRAL.lip_ap, -0.4, 2.4, 1),
+            lip_protrude: cm("Lip Protrude", NEUTRAL.lip_prot, -0.2, 1.5, 1),
+            jaw: cm("Jaw", NEUTRAL.jaw, -0.1, 2.6, 1),
             tongue_x: cm("Tongue X", NEUTRAL.tb_x, 1.0, 4.8, 2),
             tongue_y: cm("Tongue Y", NEUTRAL.tb_y, 4.8, 9.2, 2),
-            tongue_root: signed_cm("Tongue Root", NEUTRAL.root, -0.9, 0.9),
+            tongue_tip_x: cm("Tongue Tip X", tx as f64, 3.5, 8.0, 2).with_callback(pin_tip(&tip_free)),
+            tongue_tip_y: cm("Tongue Tip Y", ty as f64, 5.0, 10.8, 2).with_callback(pin_tip(&tip_free)),
+            tongue_root: signed_cm("Tongue Root", NEUTRAL.root, -1.0, 1.0),
             tip_curl: percent("Tip Curl", NEUTRAL.tt_curl),
-            soft_palate: FloatParam::new("Soft Palate", NEUTRAL.velum as f32, FloatRange::Linear { min: -0.25, max: 1.2 })
+            labiodental: percent("Labiodental", NEUTRAL.labiodental),
+            lateral: percent("Lateral", NEUTRAL.lateral),
+            soft_palate: FloatParam::new("Soft Palate", NEUTRAL.velum as f32, FloatRange::Linear { min: -0.25, max: 1.4 })
                 .with_unit(" cm2")
                 .with_value_to_string(formatters::v2s_f32_rounded(2))
                 .with_string_to_value(Arc::new(|t| {
@@ -183,12 +273,12 @@ impl Default for ChimeraParams {
                     if s.eq_ignore_ascii_case("shut") {
                         Some(NEUTRAL.velum as f32)
                     } else {
-                        s.trim_end_matches("cm2").trim_end_matches("cm²").trim().parse::<f32>().ok()
+                        parse_finite(s.trim_end_matches("cm2").trim_end_matches("cm²"))
                     }
                 })),
-            larynx: signed_cm("Larynx", NEUTRAL.larynx, -1.5, 1.5),
+            larynx: signed_cm("Larynx", NEUTRAL.larynx, -1.6, 1.6),
             false_folds: percent("False Folds", NEUTRAL.ventricular),
-            settings: RwLock::new(Settings::default()),
+            settings: PersistedSettings::new(tip_free),
             window: RwLock::new(bridge::WINDOW_DEFAULT),
         }
     }
@@ -215,8 +305,12 @@ impl ChimeraParams {
             jaw: self.jaw.value(),
             tongue_x: self.tongue_x.value(),
             tongue_y: self.tongue_y.value(),
+            tongue_tip_x: self.tongue_tip_x.value(),
+            tongue_tip_y: self.tongue_tip_y.value(),
             tongue_root: self.tongue_root.value(),
             tip_curl: self.tip_curl.value(),
+            labiodental: self.labiodental.value(),
+            lateral: self.lateral.value(),
             soft_palate: self.soft_palate.value(),
             larynx: self.larynx.value(),
             false_folds: self.false_folds.value(),
@@ -229,14 +323,14 @@ impl ChimeraParams {
 /// Projects saved with Settings version 1 stored mouth, tongue and throat posture in
 /// `Settings.artic`. This moves those values into the corresponding host parameters (defaulting
 /// missing ones to neutral so loading an old project into a modified instance resets to neutral),
-/// strips them from `Settings.artic` (keeping tongue-tip coordinates for `tip_free == false`),
-/// and bumps `Settings.version`.
+/// clears `Settings.artic`, preserves `Settings.tip_free`, and bumps `Settings.version`.
 pub fn migrate_state(state: &mut PluginState) {
+    let defs = artic_param_defs();
     if let Some(raw) = state.fields.get("settings")
         && let Ok(mut settings) = serde_json::from_str::<Settings>(raw)
         && settings.version < SETTINGS_VERSION
     {
-        for def in ARTIC_PARAM_DEFS {
+        for def in defs {
             state.params.entry(def.id.to_string()).or_insert_with(|| {
                 let val = settings.artic.get(def.key).filter(|x| x.is_finite()).map_or(def.default, |x| def.from_artic(x));
                 ParamValue::F32(val)
@@ -248,7 +342,7 @@ pub fn migrate_state(state: &mut PluginState) {
             let val = settings.artic.get(RING_PARAM_DEF.key).filter(|x| x.is_finite()).map_or(RING_PARAM_DEF.default, |x| RING_PARAM_DEF.from_artic(x));
             ParamValue::F32(val)
         });
-        strip_param_artics(&mut settings.artic);
+        settings.artic = ArticPatch::default();
         settings.version = SETTINGS_VERSION;
         if let Ok(json) = serde_json::to_string(&settings) {
             state.fields.insert("settings".to_string(), json);
@@ -257,7 +351,7 @@ pub fn migrate_state(state: &mut PluginState) {
     }
     // Even if `settings` is absent or already v2, ensure every new articulator parameter is
     // present so nih-plug resets it to neutral instead of keeping a previous instance's value.
-    for def in ARTIC_PARAM_DEFS {
+    for def in defs {
         state.params.entry(def.id.to_string()).or_insert(ParamValue::F32(def.default));
     }
 }

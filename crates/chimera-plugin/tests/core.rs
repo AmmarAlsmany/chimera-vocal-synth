@@ -1,5 +1,5 @@
 //! The instrument without a host: what it sings, and how it behaves on the audio thread.
-use chimera::anatomy::human::{ArticKey, ArticPatch, BodyMix};
+use chimera::anatomy::human::{ArticKey, BodyMix};
 use chimera::engine::Engine;
 use chimera::control::beat_player::BeatPlayer;
 use chimera::phonetics::Syllable;
@@ -407,7 +407,6 @@ fn a_restored_project_comes_back() {
         lyrics: "one two three".into(),
         body: BodyMix::CHILD,
         mode: Mode::Play,
-        artic: ArticPatch::default().with(ArticKey::TtX, 6.2).with(ArticKey::TtY, 8.1),
         tip_free: false,
         voiced: false,
         f0: 333.0,
@@ -418,7 +417,7 @@ fn a_restored_project_comes_back() {
     let settings: Settings = serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
     let prepared = Prepared::of(&settings, &shared);
     shared.restart(FS);
-    let restored_params = VoiceParams { jaw: 1.7, ..params() };
+    let restored_params = VoiceParams { jaw: 1.7, tongue_tip_x: 6.2, tongue_tip_y: 8.1, ..params() };
     let c = Core::new(FS, &settings, &prepared, restored_params, &shared);
     shared.adopt(prepared);
     let v = c.engine().voice();
@@ -427,7 +426,7 @@ fn a_restored_project_comes_back() {
     assert!(!v.source.voiced);
     assert_eq!(v.artic.target.jaw, 1.7f32 as f64);
     assert!(!v.artic.tip_free);
-    assert_eq!((v.artic.target.tt_x, v.artic.target.tt_y), (6.2, 8.1));
+    assert_eq!((v.artic.target.tt_x, v.artic.target.tt_y), (6.2f32 as f64, 8.1f32 as f64));
     assert_eq!(c.singer().cursor(), 2);
     // and a project saved by an older build, with less in it, still loads
     let old: Settings = serde_json::from_str(r#"{"version":1,"lyrics":"la"}"#).unwrap();
@@ -477,8 +476,8 @@ fn a_command_from_before_a_restore_is_dropped() {
     let params = Arc::new(ChimeraParams::default());
     let shared = Arc::new(Shared::default());
     let log = Host::default();
-    let bridge = Bridge::new(params.clone(), shared.clone(), Box::new(log.clone()));
     shared.restart(FS);
+    let bridge = Bridge::new(params.clone(), shared.clone(), Box::new(log.clone()));
     let rev = shared.revision.load(Ordering::Relaxed);
     let lyrics = || params.settings.read().unwrap().lyrics.clone();
 
@@ -487,14 +486,18 @@ fn a_command_from_before_a_restore_is_dropped() {
     bridge.command(&format!(r#"{{"rev":{rev},"type":"param","id":"fry","value":0.5}}"#));
     assert_eq!(*log.0.lock().unwrap(), ["begin fry", "set fry"]);
 
+    // Restore: snapshot restored params (`fry` = 0.0) and bump revision
+    *shared.restored_params.lock().unwrap() = vec![("fry".into(), 0.0)];
     shared.restart(FS);
     bridge.command(&format!(r#"{{"rev":{rev},"type":"lyrics","text":"stale"}}"#));
     assert_eq!(lyrics(), "current", "a stale edit must not touch the restored project");
+    // Flushing the pre-restore gesture re-asserted the restored value and ended the gesture
+    assert_eq!(*log.0.lock().unwrap(), ["begin fry", "set fry", "set fry", "end fry"]);
     bridge.command(&format!(r#"{{"rev":{rev},"type":"param","id":"fry","value":0.9}}"#));
-    assert_eq!(log.0.lock().unwrap().len(), 2, "nor move a restored parameter");
-    // but an open gesture still ends, or the VST3 layer would ignore automation on it
+    assert_eq!(log.0.lock().unwrap().len(), 4, "nor move a restored parameter");
+    // A late paramEnd from the page is now a clean no-op (no double end)
     bridge.command(&format!(r#"{{"rev":{rev},"type":"paramEnd","id":"fry"}}"#));
-    assert_eq!(log.0.lock().unwrap().last().unwrap(), "end fry");
+    assert_eq!(log.0.lock().unwrap().len(), 4);
     // a command without a revision doesn't parse, so can't slip past this
     bridge.command(r#"{"type":"lyrics","text":"no revision"}"#);
     assert_eq!(lyrics(), "current");
@@ -1411,15 +1414,20 @@ fn clipboard_shortcuts_reach_the_editor() {
 
 #[test]
 fn automating_every_articulator_parameter_moves_the_engine_in_play() {
-    use chimera_plugin::core::{ARTIC_PARAM_DEFS, RING_PARAM_DEF};
+    use chimera_plugin::core::{RING_PARAM_DEF, artic_param_defs};
     use nih_plug::prelude::Params;
 
     let cp = ChimeraParams::default();
     assert_eq!(cp.voice(), VoiceParams::default(), "VoiceParams::default matches ChimeraParams::default");
 
-    let map: std::collections::HashMap<_, _> = cp.param_map().into_iter().map(|(id, ptr, _)| (id, ptr)).collect();
-    // Every articulator parameter exists with matching defaults, bounds, and clean string round-trips
-    for def in ARTIC_PARAM_DEFS.into_iter().chain(std::iter::once(RING_PARAM_DEF)) {
+    let param_list = cp.param_map();
+    assert_eq!(param_list.len(), 28, "13 base + 15 new articulator parameters");
+    let map: std::collections::HashMap<_, _> = param_list.into_iter().map(|(id, ptr, _)| (id, ptr)).collect();
+    assert_eq!(map.len(), 28, "all 28 parameter IDs are distinct");
+
+    // Every articulator parameter exists with matching defaults, ARTIC_SPECS bounds, clean string
+    // round-trips, and rejects non-finite text (NaN/inf would serialize to JSON null and corrupt saves).
+    for def in artic_param_defs().into_iter().chain(std::iter::once(RING_PARAM_DEF)) {
         let ptr = map.get(def.id).unwrap_or_else(|| panic!("missing host parameter {}", def.id));
         // SAFETY: `cp` outlives `map`
         let (default, min, max) = unsafe { (ptr.default_plain_value(), ptr.preview_plain(0.0), ptr.preview_plain(1.0)) };
@@ -1433,7 +1441,11 @@ fn automating_every_articulator_parameter_moves_the_engine_in_play() {
                 (s, p)
             };
             let parsed = parsed.unwrap_or_else(|| panic!("{}: couldn't parse {formatted:?}", def.id));
-            assert!((parsed - norm).abs() < 0.05, "{}: {norm} -> {formatted:?} -> {parsed}", def.id);
+            assert!(parsed.is_finite() && (parsed - norm).abs() < 0.05, "{}: {norm} -> {formatted:?} -> {parsed}", def.id);
+        }
+        for bad in ["NaN", "nan", "NaN cm", "NaN cm2", "NaN %", "inf", "-inf", "infinity", "inf cm", "", "abc"] {
+            let parsed = unsafe { ptr.string_to_normalized_value(bad) };
+            assert_eq!(parsed, None, "{}: non-finite or invalid input {bad:?} must be rejected, got {parsed:?}", def.id);
         }
     }
     // Soft palate also accepts "Shut"
@@ -1444,25 +1456,32 @@ fn automating_every_articulator_parameter_moves_the_engine_in_play() {
     };
     assert!((shut_plain - chimera::anatomy::human::NEUTRAL.velum as f32).abs() < 1e-5);
 
-    // Automating every one of the 12 articulator parameters moves the engine's articulator in Play
+    // Automating every one of the 16 articulator parameters moves the engine's articulator in Play
+    // (starting from tip_free = true: moving tongue_tip_x/y automatically pins the tip!)
     let shared = Shared::default();
-    let mut c = core_with(&Settings { mode: Mode::Play, ..Default::default() }, &shared);
+    let mut c = core_with(&Settings { mode: Mode::Play, tip_free: true, ..Default::default() }, &shared);
+    assert!(c.engine().voice().artic.tip_free);
     let moved = VoiceParams {
         rounding: 0.85,
-        lips_open: 1.9,
-        lip_protrude: 1.1,
-        jaw: 2.0,
+        lips_open: 2.3,
+        lip_protrude: 1.45,
+        jaw: 2.5,
         tongue_x: 3.9,
         tongue_y: 8.1,
-        tongue_root: -0.6,
+        tongue_tip_x: 6.6,
+        tongue_tip_y: 8.8,
+        tongue_root: -0.95,
         tip_curl: 0.75,
-        soft_palate: 0.9,
-        larynx: -1.1,
+        labiodental: 0.9,
+        lateral: 0.4,
+        soft_palate: 1.3,
+        larynx: -1.55,
         ring: 0.7,
         false_folds: 0.65,
         ..params()
     };
     run_with(&mut c, &shared, &moved, &[(0, on(57))], (FS * 0.25) as usize, |_| 256);
+    assert!(!c.engine().voice().artic.tip_free, "automating tongue_tip_x/y auto-pins tip_free");
     let t = c.engine().voice().artic.target;
     let x = c.engine().voice().artic.x;
     let check_artic = |k: ArticKey, want: f64| {
@@ -1470,15 +1489,19 @@ fn automating_every_articulator_parameter_moves_the_engine_in_play() {
         assert!((x.get(k) - want).abs() < 0.15, "{k:?} live x {} did not track {want}", x.get(k));
     };
     check_artic(ArticKey::LipWidth, 1.0 - 0.85);
-    check_artic(ArticKey::LipAp, 1.9);
-    check_artic(ArticKey::LipProt, 1.1);
-    check_artic(ArticKey::Jaw, 2.0);
+    check_artic(ArticKey::LipAp, 2.3);
+    check_artic(ArticKey::LipProt, 1.45);
+    check_artic(ArticKey::Jaw, 2.5);
     check_artic(ArticKey::TbX, 3.9);
     check_artic(ArticKey::TbY, 8.1);
-    check_artic(ArticKey::Root, -0.6);
+    check_artic(ArticKey::TtX, 6.6);
+    check_artic(ArticKey::TtY, 8.8);
+    check_artic(ArticKey::Root, -0.95);
     check_artic(ArticKey::TtCurl, 0.75);
-    check_artic(ArticKey::Velum, 0.9);
-    check_artic(ArticKey::Larynx, -1.1);
+    check_artic(ArticKey::Labiodental, 0.9);
+    check_artic(ArticKey::Lateral, 0.4);
+    check_artic(ArticKey::Velum, 1.3);
+    check_artic(ArticKey::Larynx, -1.55);
     check_artic(ArticKey::Epilarynx, 0.7);
     check_artic(ArticKey::Ventricular, 0.65);
 }
@@ -1486,7 +1509,7 @@ fn automating_every_articulator_parameter_moves_the_engine_in_play() {
 #[test]
 fn v1_project_migrates_posture_to_host_parameters_and_empty_loads_at_neutral() {
     use chimera::anatomy::human::NEUTRAL;
-    use chimera_plugin::core::{ARTIC_PARAM_DEFS, SETTINGS_VERSION};
+    use chimera_plugin::core::{SETTINGS_VERSION, artic_param_defs};
     use chimera_plugin::migrate_state;
     use nih_plug::prelude::PluginState;
     use nih_plug::wrapper::state::ParamValue;
@@ -1497,27 +1520,31 @@ fn v1_project_migrates_posture_to_host_parameters_and_empty_loads_at_neutral() {
         other => panic!("expected F32 for {id}, got {other:?}"),
     };
 
-    // 1. A project saved by v0.2.1 (Settings v1) with a custom Play posture and pinned tongue tip
+    // 1. A project saved by released plugin-v0.2.1 (12 params, no `mpe`, Settings v1) with a custom
+    // Play posture spanning full 2D handle bounds + pinned tongue tip + stray `dorsum`
     let v1_settings = serde_json::json!({
         "version": 1,
         "lyrics": "saved words",
         "body": { "female": 0.5, "child": 0.0 },
         "mode": "play",
         "artic": {
-            "jaw": 2.55,        // above knob max 2.4 (possible from 2D face handle): clamped to 2.4
+            "jaw": 2.55,        // full 2D handle range (-0.1..2.6): preserved without truncation!
             "lipWidth": 0.2,    // rounding = 0.8
-            "lipAp": 1.6,
-            "lipProt": 0.9,
+            "lipAp": -0.35,     // full 2D handle range (-0.4..2.4): preserved!
+            "lipProt": 1.48,    // full 2D handle range (-0.2..1.5): preserved!
             "tbX": 3.7,
             "tbY": 7.9,
-            "root": -0.5,
+            "ttX": 6.6,
+            "ttY": 8.8,
+            "root": -0.95,      // full engine range (-1.0..1.0): preserved!
             "ttCurl": 0.4,
-            "velum": 0.6,
-            "larynx": -0.8,
+            "labiodental": 0.85,
+            "lateral": 0.35,
+            "velum": 1.35,      // full 2D handle range (-0.25..1.4): preserved!
+            "larynx": -1.6,     // full 2D handle range (-1.6..1.6): preserved!
             "ventricular": 0.3,
             "epilarynx": 0.9,   // ignored because `ring` already exists in state.params
-            "ttX": 6.1,
-            "ttY": 8.2
+            "dorsum": 0.5       // cleared when migrating to v2
         },
         "tipFree": false,
         "voiced": true,
@@ -1526,31 +1553,49 @@ fn v1_project_migrates_posture_to_host_parameters_and_empty_loads_at_neutral() {
     });
     let mut state = PluginState {
         version: "0.2.1".into(),
-        params: BTreeMap::from([("ring".into(), ParamValue::F32(0.4)), ("breath".into(), ParamValue::F32(9.0))]),
+        params: BTreeMap::from([
+            ("gain".into(), ParamValue::F32(0.0)),
+            ("vibrato".into(), ParamValue::F32(35.0)),
+            ("vibrato_rate".into(), ParamValue::F32(6.0)),
+            ("breath".into(), ParamValue::F32(9.0)),
+            ("pressed".into(), ParamValue::F32(0.5)),
+            ("bright".into(), ParamValue::F32(0.25)),
+            ("breathy".into(), ParamValue::F32(0.15)),
+            ("rough".into(), ParamValue::F32(0.1)),
+            ("fry".into(), ParamValue::F32(0.0)),
+            ("glide".into(), ParamValue::F32(0.06)),
+            ("ring".into(), ParamValue::F32(0.4)),
+            ("restart".into(), ParamValue::Bool(true)),
+        ]),
         fields: BTreeMap::from([("settings".into(), v1_settings.to_string())]),
     };
     migrate_state(&mut state);
 
-    assert!((f32_param(&state, "jaw") - 2.4).abs() < 1e-6, "clamped to knob max");
+    assert!((f32_param(&state, "jaw") - 2.55).abs() < 1e-6, "full 2D handle jaw preserved");
     assert!((f32_param(&state, "rounding") - 0.8).abs() < 1e-6);
-    assert!((f32_param(&state, "lips_open") - 1.6).abs() < 1e-6);
-    assert!((f32_param(&state, "lip_protrude") - 0.9).abs() < 1e-6);
+    assert!((f32_param(&state, "lips_open") - (-0.35)).abs() < 1e-6);
+    assert!((f32_param(&state, "lip_protrude") - 1.48).abs() < 1e-6);
     assert!((f32_param(&state, "tongue_x") - 3.7).abs() < 1e-6);
     assert!((f32_param(&state, "tongue_y") - 7.9).abs() < 1e-6);
-    assert!((f32_param(&state, "tongue_root") - (-0.5)).abs() < 1e-6);
+    assert!((f32_param(&state, "tongue_tip_x") - 6.6).abs() < 1e-6);
+    assert!((f32_param(&state, "tongue_tip_y") - 8.8).abs() < 1e-6);
+    assert!((f32_param(&state, "tongue_root") - (-0.95)).abs() < 1e-6);
     assert!((f32_param(&state, "tip_curl") - 0.4).abs() < 1e-6);
-    assert!((f32_param(&state, "soft_palate") - 0.6).abs() < 1e-6);
-    assert!((f32_param(&state, "larynx") - (-0.8)).abs() < 1e-6);
+    assert!((f32_param(&state, "labiodental") - 0.85).abs() < 1e-6);
+    assert!((f32_param(&state, "lateral") - 0.35).abs() < 1e-6);
+    assert!((f32_param(&state, "soft_palate") - 1.35).abs() < 1e-6);
+    assert!((f32_param(&state, "larynx") - (-1.6)).abs() < 1e-6);
     assert!((f32_param(&state, "false_folds") - 0.3).abs() < 1e-6);
     assert!((f32_param(&state, "ring") - 0.4).abs() < 1e-6, "v1 ring param wins over settings.artic.epilarynx");
 
     let migrated: Settings = serde_json::from_str(&state.fields["settings"]).unwrap();
     assert_eq!(migrated.version, SETTINGS_VERSION);
     assert!(!migrated.tip_free);
-    assert_eq!(migrated.artic.get(ArticKey::TtX), Some(6.1));
-    assert_eq!(migrated.artic.get(ArticKey::TtY), Some(8.2));
-    assert_eq!(migrated.artic.get(ArticKey::Jaw), None, "migrated keys stripped from Settings.artic");
-    assert_eq!(migrated.artic.get(ArticKey::Epilarynx), None);
+    assert!(migrated.artic.is_empty(), "v2 Settings.artic is cleared completely");
+
+    // JSON round-trip of the migrated PluginState succeeds cleanly
+    let json = serde_json::to_string(&state).unwrap();
+    let _: PluginState = serde_json::from_str(&json).unwrap();
 
     // Running migration again is a no-op
     let once = state.clone();
@@ -1565,7 +1610,7 @@ fn v1_project_migrates_posture_to_host_parameters_and_empty_loads_at_neutral() {
         fields: BTreeMap::from([("settings".into(), r#"{"lyrics":"hi","artic":{}}"#.into())]),
     };
     migrate_state(&mut empty);
-    for def in ARTIC_PARAM_DEFS {
+    for def in artic_param_defs() {
         assert!((f32_param(&empty, def.id) - def.default).abs() < 1e-6, "{} should be neutral {}", def.id, def.default);
     }
     let migrated_empty: Settings = serde_json::from_str(&empty.fields["settings"]).unwrap();
@@ -1608,8 +1653,8 @@ fn ring_and_twang_share_one_source_of_truth_and_never_clobber_each_other() {
 
     let cp = Arc::new(ChimeraParams::default());
     let shared = Arc::new(Shared::default());
-    let bridge = Bridge::new(cp.clone(), shared.clone(), Box::new(Host));
     let mut c = chimera_plugin::rebuild(&cp, &shared, cp.voice(), FS).unwrap();
+    let bridge = Bridge::new(cp.clone(), shared.clone(), Box::new(Host));
     let rev = shared.revision.load(Ordering::Relaxed);
 
     // Enter Play and set Ring/Twang via the single `ring` host parameter
@@ -1618,25 +1663,22 @@ fn ring_and_twang_share_one_source_of_truth_and_never_clobber_each_other() {
     run_with(&mut c, &shared, &with_ring, &[], 256, |_| 256);
     assert!((c.engine().voice().artic.target.epilarynx - 0.8).abs() < 1e-6);
 
-    // An `artic` command carrying host-parameterized keys (epilarynx, jaw) is ignored, while
-    // tongue-tip keys (`ttX`, `ttY`, `tipFree`) still apply and persist.
+    // An `artic` command carrying articulator values is ignored (only `tipFree` travels there)
     bridge.command(&format!(r#"{{"rev":{rev},"type":"artic","values":{{"epilarynx":0.1,"jaw":2.2,"ttX":6.3,"ttY":8.4}},"tipFree":false}}"#));
     {
-        let s = cp.settings.read().unwrap();
-        assert_eq!(s.artic.get(ArticKey::Epilarynx), None);
-        assert_eq!(s.artic.get(ArticKey::Jaw), None);
-        assert_eq!(s.artic.get(ArticKey::TtX), Some(6.3));
-        assert_eq!(s.artic.get(ArticKey::TtY), Some(8.4));
+        let s = cp.settings.read_snapshot();
+        assert!(s.artic.is_empty());
         assert!(!s.tip_free);
     }
-    run_with(&mut c, &shared, &with_ring, &[], 256, |_| 256);
+    let with_tip = VoiceParams { tongue_tip_x: 6.3, tongue_tip_y: 8.4, ..with_ring };
+    run_with(&mut c, &shared, &with_tip, &[], 256, |_| 256);
     assert!((c.engine().voice().artic.target.epilarynx - 0.8).abs() < 1e-6, "artic command cannot clobber ring");
     assert!((c.engine().voice().artic.target.jaw - 0.6).abs() < 1e-6, "artic command cannot clobber jaw");
     assert!(!c.engine().voice().artic.tip_free);
-    assert_eq!((c.engine().voice().artic.target.tt_x, c.engine().voice().artic.target.tt_y), (6.3, 8.4));
+    assert_eq!((c.engine().voice().artic.target.tt_x, c.engine().voice().artic.target.tt_y), (6.3f32 as f64, 8.4f32 as f64));
 
     // Moving another parameter does not clobber ring/twang either
-    let also_fry = VoiceParams { fry: 0.4, jaw: 1.5, ..with_ring };
+    let also_fry = VoiceParams { fry: 0.4, jaw: 1.5, ..with_tip };
     run_with(&mut c, &shared, &also_fry, &[], 256, |_| 256);
     assert!((c.engine().voice().artic.target.epilarynx - 0.8).abs() < 1e-6);
     assert!((c.engine().voice().artic.target.jaw - 1.5).abs() < 1e-6);
@@ -1654,15 +1696,19 @@ fn play_posture_does_not_leak_into_sing_speak_or_beatbox_while_ring_stays_active
 
     let extreme = VoiceParams {
         rounding: 1.0,
-        lips_open: -0.3,
-        lip_protrude: 1.4,
-        jaw: 2.4,
+        lips_open: -0.4,
+        lip_protrude: 1.5,
+        jaw: 2.6,
         tongue_x: 1.0,
         tongue_y: 4.8,
-        tongue_root: 0.9,
+        tongue_tip_x: 5.0,
+        tongue_tip_y: 9.5,
+        tongue_root: 1.0,
         tip_curl: 1.0,
-        soft_palate: 1.2,
-        larynx: 1.5,
+        labiodental: 1.0,
+        lateral: 1.0,
+        soft_palate: 1.4,
+        larynx: 1.6,
         false_folds: 1.0,
         ring: 0.0,
         ..params()
@@ -1674,7 +1720,7 @@ fn play_posture_does_not_leak_into_sing_speak_or_beatbox_while_ring_stays_active
     let out_clean = run(&mut clean, &shared_a, &[(0, on(57)), ((FS * 0.4) as usize, off(57))], (FS * 0.6) as usize, |_| 256);
 
     let shared_b = Shared::default();
-    let settings_b = Settings { mode: Mode::Sing, artic: ArticPatch::default().with(ArticKey::TtX, 5.0).with(ArticKey::TtY, 9.5), tip_free: false, ..Default::default() };
+    let settings_b = Settings { mode: Mode::Sing, tip_free: false, ..Default::default() };
     let prepared_b = Prepared::of(&settings_b, &shared_b);
     shared_b.restart(FS);
     let mut with_extreme = Core::new(FS, &settings_b, &prepared_b, extreme, &shared_b);
@@ -1692,7 +1738,7 @@ fn play_posture_does_not_leak_into_sing_speak_or_beatbox_while_ring_stays_active
         assert!((with_extreme.engine().voice().artic.target.epilarynx - 0.85).abs() < 1e-6, "{mode:?}: ring did not apply");
         match mode {
             Mode::Play => {
-                assert!((with_extreme.engine().voice().artic.target.jaw - 2.4).abs() < 1e-6, "Play posture returned");
+                assert!((with_extreme.engine().voice().artic.target.jaw - 2.6).abs() < 1e-5, "Play posture returned");
                 assert!(!with_extreme.engine().voice().artic.tip_free, "pinned tip returned in Play");
                 assert_eq!((with_extreme.engine().voice().artic.target.tt_x, with_extreme.engine().voice().artic.target.tt_y), (5.0, 9.5));
             }
@@ -1711,6 +1757,161 @@ fn play_posture_does_not_leak_into_sing_speak_or_beatbox_while_ring_stays_active
                 let child_ready = beat_ready(BodyMix::CHILD);
                 assert!((with_extreme.engine().voice().artic.target.tb_y - child_ready.get(ArticKey::TbY).unwrap()).abs() < 1e-6);
             }
+        }
+    }
+}
+
+/// Found by review: changing only `artic.target` on a mode switch left live `artic.x` at Play's
+/// old pose (e.g. open velum 1.4), distorting the first note or Beatbox kick in the same block.
+#[test]
+fn switching_out_of_play_snaps_posture_before_first_note_in_same_block() {
+    let extreme = VoiceParams {
+        soft_palate: 1.4,
+        jaw: 2.6,
+        lips_open: -0.4,
+        rounding: 1.0,
+        false_folds: 1.0,
+        tongue_x: 1.0,
+        tongue_y: 4.8,
+        larynx: 1.6,
+        ..params()
+    };
+    let neutral = params();
+    for (dest, note) in [(Mode::Sing, 57u8), (Mode::Speak, 60u8), (Mode::Beatbox, 36u8)] {
+        let render = |p: VoiceParams| {
+            let shared = Shared::default();
+            // Use vowel lyrics/speech so any silent constriction's RNG offset during Play doesn't
+            // mask real acoustic differences with uncorrelated /t/ burst noise.
+            let settings = Settings {
+                mode: Mode::Play,
+                lyrics: "ah".into(),
+                speech: SpeechSettings { text: "ah".into(), ..Default::default() },
+                beat: BeatSettings { mic: false, ..Default::default() },
+                ..Default::default()
+            };
+            let prepared = Prepared::of(&settings, &shared);
+            shared.restart(FS);
+            let mut c = Core::new(FS, &settings, &prepared, p, &shared);
+            shared.adopt(prepared);
+            // Let the silent Play posture settle for 200 ms
+            run_with(&mut c, &shared, &p, &[], (FS * 0.2) as usize, |_| 256);
+            // Switch mode and fire a note/kick in the very same block
+            shared.edit(|q| q.mode = Some(dest));
+            let out = run_with(&mut c, &shared, &p, &[(0, on(note))], (FS * 0.2) as usize, |_| 256);
+            (out, c.engine().voice().artic.x)
+        };
+        let (from_neutral, artic_neutral) = render(neutral);
+        let (from_extreme, artic_extreme) = render(extreme);
+        assert!(peak(&from_neutral) > 0.005, "{dest:?} should sound");
+        // Every articulator position must match immediately after the mode switch
+        for k in ArticKey::ALL {
+            assert!((artic_neutral.get(k) - artic_extreme.get(k)).abs() < 1e-6, "{dest:?} {k:?} leaked: {} vs {}", artic_neutral.get(k), artic_extreme.get(k));
+        }
+        // RMS envelope in 20 ms windows must match tightly (self-oscillating fold onset seeded by
+        // waveguide turbulence RNG can vary by ~1-2% in RMS; an unsnapped Play posture leaks >10%)
+        let win = (FS * 0.02) as usize;
+        for (i, (a, b)) in from_neutral.chunks(win).zip(from_extreme.chunks(win)).enumerate() {
+            let ra = (a.iter().map(|&s| (s as f64) * (s as f64)).sum::<f64>() / a.len() as f64).sqrt();
+            let rb = (b.iter().map(|&s| (s as f64) * (s as f64)).sum::<f64>() / b.len() as f64).sqrt();
+            assert!((ra - rb).abs() < 0.015, "{dest:?} window {i}: RMS {ra:.5} vs {rb:.5}");
+        }
+    }
+}
+
+/// Automating Play parameters with Whisper on and breath held produces broadband frication noise
+/// across places of articulation: alveolar (/s/), postalveolar (/ʃ/), dental (/θ/), labiodental
+/// (/f/), velar (/x/) and lateral (/ɬ/).
+#[test]
+fn whispered_fricatives_from_daw_automation_produce_broadband_noise() {
+    use chimera::phonetics::inventory::phoneme;
+    use chimera::voice::human_airway::FRICATION_FADE_AREA;
+
+    fn rms(x: &[f32]) -> f64 {
+        (x.iter().map(|&s| (s as f64) * (s as f64)).sum::<f64>() / x.len().max(1) as f64).sqrt()
+    }
+    fn high_band_rms(x: &[f32]) -> f64 {
+        let mut sum = 0.0f64;
+        let mut n = 0usize;
+        for w in x.windows(3) {
+            let hp = w[2] as f64 - 2.0 * w[1] as f64 + w[0] as f64;
+            sum += hp * hp;
+            n += 1;
+        }
+        (sum / n.max(1) as f64).sqrt()
+    }
+    fn diff1_rms(x: &[f32]) -> f64 {
+        let mut sum = 0.0f64;
+        let mut n = 0usize;
+        for w in x.windows(2) {
+            let d = w[1] as f64 - w[0] as f64;
+            sum += d * d;
+            n += 1;
+        }
+        (sum / n.max(1) as f64).sqrt()
+    }
+
+    let apply_patch = |patch: &chimera::anatomy::human::ArticPatch| -> VoiceParams {
+        let mut p = params();
+        if let Some(v) = patch.get(ArticKey::LipWidth) { p.rounding = (1.0 - v) as f32; }
+        if let Some(v) = patch.get(ArticKey::LipAp) { p.lips_open = v as f32; }
+        if let Some(v) = patch.get(ArticKey::LipProt) { p.lip_protrude = v as f32; }
+        if let Some(v) = patch.get(ArticKey::Jaw) { p.jaw = v as f32; }
+        if let Some(v) = patch.get(ArticKey::TbX) { p.tongue_x = v as f32; }
+        if let Some(v) = patch.get(ArticKey::TbY) { p.tongue_y = v as f32; }
+        if let Some(v) = patch.get(ArticKey::TtX) { p.tongue_tip_x = v as f32; }
+        if let Some(v) = patch.get(ArticKey::TtY) { p.tongue_tip_y = v as f32; }
+        if let Some(v) = patch.get(ArticKey::Root) { p.tongue_root = v as f32; }
+        if let Some(v) = patch.get(ArticKey::TtCurl) { p.tip_curl = v as f32; }
+        if let Some(v) = patch.get(ArticKey::Labiodental) { p.labiodental = v as f32; }
+        if let Some(v) = patch.get(ArticKey::Lateral) { p.lateral = v as f32; }
+        if let Some(v) = patch.get(ArticKey::Velum) { p.soft_palate = v as f32; }
+        if let Some(v) = patch.get(ArticKey::Larynx) { p.larynx = v as f32; }
+        if let Some(v) = patch.get(ArticKey::Ventricular) { p.false_folds = v as f32; }
+        p
+    };
+
+    let measure = |target: VoiceParams| -> (f64, f64, f64, f64, usize, f64, bool) {
+        let shared = Shared::default();
+        let settings = Settings { mode: Mode::Play, voiced: false, tip_free: true, ..Default::default() };
+        let mut c = core_with(&settings, &shared);
+        shared.edit(|p| p.hold = Some(true));
+        // Start at neutral whisper, then automate to `target` (as a DAW lane would!)
+        run_with(&mut c, &shared, &params(), &[], (FS * 0.15) as usize, |_| 256);
+        run_with(&mut c, &shared, &target, &[], (FS * 0.25) as usize, |_| 256);
+        let steady = run_with(&mut c, &shared, &target, &[], (FS * 0.25) as usize, |_| 256);
+        assert!(steady.iter().all(|s| s.is_finite()));
+        let v = c.engine().voice();
+        let min_a = v.airway.ph_min.iter().chain(v.airway.or_min.iter()).copied().fold(f64::INFINITY, f64::min);
+        let sources = v.airway.net.noise_sources();
+        let n_noise = sources.len();
+        let fric_level: f64 = sources.iter().skip(1).map(|s| s.level).sum();
+        (rms(&steady), diff1_rms(&steady), high_band_rms(&steady), min_a, n_noise, fric_level, v.artic.tip_free)
+    };
+
+    let (n_rms, _n_d1, n_hi, n_min_a, n_noise, n_fric, n_free) = measure(params());
+    assert!(n_free && n_min_a > FRICATION_FADE_AREA && n_noise == 1 && n_fric == 0.0, "neutral whisper has no supraglottal constriction");
+
+    for (ipa, expect_pinned) in [("s", true), ("ʃ", true), ("θ", true), ("f", false), ("x", false), ("ɬ", true)] {
+        let target = apply_patch(&phoneme(ipa, BodyMix::MALE).unwrap().targets);
+        let (r, _d1, hi, min_a, nn, fric, free) = measure(target);
+        assert_eq!(!free, expect_pinned, "/{ipa}/ tip_free={free}, expected pinned={expect_pinned}");
+        assert!(min_a < FRICATION_FADE_AREA * 0.5, "/{ipa}/ min_a={min_a:.3} did not form a fricative constriction");
+        assert!(nn >= 2 && fric > 40.0, "/{ipa}/ did not drive supraglottal frication (n_noise={nn}, fric={fric:.2})");
+        match ipa {
+            "s" => assert!(hi > n_hi * 2.0, "/s/ high-band RMS {hi:.5} must be >2x neutral {n_hi:.5}"),
+            "ʃ" => assert!(hi > n_hi * 1.5, "/ʃ/ high-band RMS {hi:.5} must be >1.5x neutral {n_hi:.5}"),
+            "f" => {
+                assert!(hi > 0.015, "/f/ must produce audible high-band frication, got {hi:.5}");
+                assert!(hi / r > (n_hi / n_rms) * 1.2, "/f/ spectral brightness {:.2} must exceed neutral {:.2}", hi / r, n_hi / n_rms);
+            }
+            "ɬ" => {
+                assert!(r > n_rms * 2.0, "/ɬ/ broadband RMS {r:.5} must be >2x neutral {n_rms:.5}");
+                // Without `lateral`, the same alveolar closure stops airflow instead of making /ɬ/
+                let stopped = VoiceParams { lateral: 0.0, ..target };
+                let (r_stop, _, _, _, _, _, _) = measure(stopped);
+                assert!(r > r_stop * 5.0, "/ɬ/ with lateral ({r:.5}) must escape around closure vs lateral=0 ({r_stop:.5})");
+            }
+            _ => {}
         }
     }
 }
@@ -1736,4 +1937,374 @@ fn play_mode_articulator_parameters_are_block_size_independent() {
         let first = out.iter().zip(&reference).position(|(a, b)| a.to_bits() != b.to_bits());
         assert_eq!(first, None, "Play blocks of {name} differ from 512");
     }
+}
+
+/// Regression tests through the real exported CLAP ABI (`chimera_plugin::clap_entry`):
+/// 1. Host text entry (`NaN cm2`, `inf`, etc.) is rejected so a saved project can never corrupt.
+/// 2. Valid text entry (`Shut`, `0.65 cm2`, `80 %`) applies via `params.flush`, saves, and reloads.
+/// 3. A released v0.2.1 12-param project loaded into a dirty instance preserves full legacy 2D
+///    handle poses (`jaw = 2.55`, `lipAp = -0.35`, `velum = 1.35`, `larynx = -1.6`, `root = -0.95`)
+///    without truncation and resets omitted new parameters to neutral.
+/// 4. Moving `tongue_tip_y` through CLAP automation sets `tipFree = false` in saved state, and
+///    reloading a `tipFree = true` project restores `tipFree = true`.
+#[test]
+fn clap_abi_rejects_non_finite_text_preserves_v1_poses_and_persists_tip_pin() {
+    use nih_plug::wrapper::clap::{CLAP_PLUGIN_FACTORY_ID, CLAP_VERSION, clap_host, clap_plugin, clap_plugin_factory};
+    use std::ffi::{CStr, CString, c_char, c_void};
+    use std::ptr;
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct ClapParamInfo {
+        id: u32,
+        flags: u32,
+        cookie: *mut c_void,
+        name: [c_char; 256],
+        module: [c_char; 1024],
+        min_value: f64,
+        max_value: f64,
+        default_value: f64,
+    }
+    #[repr(C)]
+    struct ClapEventHeader {
+        size: u32,
+        time: u32,
+        space_id: u16,
+        type_: u16,
+        flags: u32,
+    }
+    #[repr(C)]
+    struct ClapEventParamValue {
+        header: ClapEventHeader,
+        param_id: u32,
+        cookie: *mut c_void,
+        note_id: i32,
+        port_index: i16,
+        channel: i16,
+        key: i16,
+        value: f64,
+    }
+    #[repr(C)]
+    struct ClapInputEvents {
+        ctx: *mut c_void,
+        size: Option<unsafe extern "C" fn(*const ClapInputEvents) -> u32>,
+        get: Option<unsafe extern "C" fn(*const ClapInputEvents, u32) -> *const ClapEventHeader>,
+    }
+    #[repr(C)]
+    struct ClapOutputEvents {
+        ctx: *mut c_void,
+        try_push: Option<unsafe extern "C" fn(*const ClapOutputEvents, *const ClapEventHeader) -> bool>,
+    }
+    #[repr(C)]
+    struct ClapPluginParams {
+        count: Option<unsafe extern "C" fn(*const clap_plugin) -> u32>,
+        get_info: Option<unsafe extern "C" fn(*const clap_plugin, u32, *mut ClapParamInfo) -> bool>,
+        get_value: Option<unsafe extern "C" fn(*const clap_plugin, u32, *mut f64) -> bool>,
+        value_to_text: Option<unsafe extern "C" fn(*const clap_plugin, u32, f64, *mut c_char, u32) -> bool>,
+        text_to_value: Option<unsafe extern "C" fn(*const clap_plugin, u32, *const c_char, *mut f64) -> bool>,
+        flush: Option<unsafe extern "C" fn(*const clap_plugin, *const ClapInputEvents, *const ClapOutputEvents)>,
+    }
+    #[repr(C)]
+    struct ClapIStream {
+        ctx: *mut c_void,
+        read: Option<unsafe extern "C" fn(*const ClapIStream, *mut c_void, u64) -> i64>,
+    }
+    #[repr(C)]
+    struct ClapOStream {
+        ctx: *mut c_void,
+        write: Option<unsafe extern "C" fn(*const ClapOStream, *const c_void, u64) -> i64>,
+    }
+    #[repr(C)]
+    struct ClapPluginState {
+        save: Option<unsafe extern "C" fn(*const clap_plugin, *const ClapOStream) -> bool>,
+        load: Option<unsafe extern "C" fn(*const clap_plugin, *const ClapIStream) -> bool>,
+    }
+
+    unsafe extern "C" fn host_get_ext(_: *const clap_host, _: *const c_char) -> *const c_void {
+        ptr::null()
+    }
+    unsafe extern "C" fn host_noop(_: *const clap_host) {}
+    unsafe extern "C" fn in_size(list: *const ClapInputEvents) -> u32 {
+        let v = unsafe { &*(list.read().ctx as *const Vec<ClapEventParamValue>) };
+        v.len() as u32
+    }
+    unsafe extern "C" fn in_get(list: *const ClapInputEvents, idx: u32) -> *const ClapEventHeader {
+        let v = unsafe { &*(list.read().ctx as *const Vec<ClapEventParamValue>) };
+        &v[idx as usize].header
+    }
+    unsafe extern "C" fn out_push(_: *const ClapOutputEvents, _: *const ClapEventHeader) -> bool {
+        true
+    }
+    unsafe extern "C" fn stream_write(s: *const ClapOStream, buf: *const c_void, size: u64) -> i64 {
+        let out = unsafe { &mut *(s.read().ctx as *mut Vec<u8>) };
+        let slice = unsafe { std::slice::from_raw_parts(buf as *const u8, size as usize) };
+        out.extend_from_slice(slice);
+        size as i64
+    }
+    unsafe extern "C" fn stream_read(s: *const ClapIStream, buf: *mut c_void, size: u64) -> i64 {
+        let (data, pos) = unsafe { &mut *(s.read().ctx as *mut (&[u8], usize)) };
+        let n = (data.len() - *pos).min(size as usize);
+        if n > 0 {
+            unsafe { ptr::copy_nonoverlapping(data.as_ptr().add(*pos), buf as *mut u8, n) };
+            *pos += n;
+        }
+        n as i64
+    }
+
+    struct ClapInstance {
+        plugin: *const clap_plugin,
+        params: *const ClapPluginParams,
+        state: *const ClapPluginState,
+        by_name: std::collections::HashMap<String, ClapParamInfo>,
+    }
+    impl Drop for ClapInstance {
+        fn drop(&mut self) {
+            unsafe { ((*self.plugin).destroy.unwrap())(self.plugin) };
+        }
+    }
+    impl ClapInstance {
+        fn new(host: *const clap_host) -> Self {
+            unsafe {
+                let factory = (chimera_plugin::clap_entry.get_factory.unwrap())(CLAP_PLUGIN_FACTORY_ID.as_ptr()) as *const clap_plugin_factory;
+                assert!(!factory.is_null());
+                let id = CString::new("com.github.jamesondh.chimera").unwrap();
+                let plugin = ((*factory).create_plugin.unwrap())(factory, host, id.as_ptr());
+                assert!(!plugin.is_null());
+                assert!(((*plugin).init.unwrap())(plugin));
+                let get_ext = (*plugin).get_extension.unwrap();
+                let params = get_ext(plugin, c"clap.params".as_ptr()) as *const ClapPluginParams;
+                let state = get_ext(plugin, c"clap.state".as_ptr()) as *const ClapPluginState;
+                assert!(!params.is_null() && !state.is_null());
+                let count = ((*params).count.unwrap())(plugin);
+                let mut by_name = std::collections::HashMap::new();
+                for i in 0..count {
+                    let mut info: ClapParamInfo = std::mem::zeroed();
+                    assert!(((*params).get_info.unwrap())(plugin, i, &mut info));
+                    let name = CStr::from_ptr(info.name.as_ptr()).to_str().unwrap().to_string();
+                    by_name.insert(name, info);
+                }
+                Self { plugin, params, state, by_name }
+            }
+        }
+        fn text_to_value(&self, name: &str, text: &str) -> Option<f64> {
+            let info = self.by_name[name];
+            let c = CString::new(text).unwrap();
+            let mut out = 0.0f64;
+            let ok = unsafe { ((*self.params).text_to_value.unwrap())(self.plugin, info.id, c.as_ptr(), &mut out) };
+            ok.then_some(out)
+        }
+        fn get_value(&self, name: &str) -> f64 {
+            let info = self.by_name[name];
+            let mut out = f64::NAN;
+            assert!(unsafe { ((*self.params).get_value.unwrap())(self.plugin, info.id, &mut out) });
+            out
+        }
+        fn set_values(&self, edits: &[(&str, f64)]) {
+            let mut events: Vec<ClapEventParamValue> = edits
+                .iter()
+                .map(|&(name, value)| {
+                    let info = self.by_name[name];
+                    ClapEventParamValue {
+                        header: ClapEventHeader { size: std::mem::size_of::<ClapEventParamValue>() as u32, time: 0, space_id: 0, type_: 5, flags: 0 },
+                        param_id: info.id,
+                        cookie: info.cookie,
+                        note_id: -1,
+                        port_index: -1,
+                        channel: -1,
+                        key: -1,
+                        value,
+                    }
+                })
+                .collect();
+            let in_ev = ClapInputEvents { ctx: &mut events as *mut _ as *mut c_void, size: Some(in_size), get: Some(in_get) };
+            let out_ev = ClapOutputEvents { ctx: ptr::null_mut(), try_push: Some(out_push) };
+            unsafe { ((*self.params).flush.unwrap())(self.plugin, &in_ev, &out_ev) };
+        }
+        fn save(&self) -> Vec<u8> {
+            let mut buf = Vec::new();
+            let stream = ClapOStream { ctx: &mut buf as *mut _ as *mut c_void, write: Some(stream_write) };
+            assert!(unsafe { ((*self.state).save.unwrap())(self.plugin, &stream) });
+            buf
+        }
+        fn load(&self, bytes: &[u8]) -> bool {
+            let mut state = (bytes, 0usize);
+            let stream = ClapIStream { ctx: &mut state as *mut _ as *mut c_void, read: Some(stream_read) };
+            unsafe { ((*self.state).load.unwrap())(self.plugin, &stream) }
+        }
+    }
+
+    let host = clap_host {
+        clap_version: CLAP_VERSION,
+        host_data: ptr::null_mut(),
+        name: c"test".as_ptr(),
+        vendor: c"test".as_ptr(),
+        url: c"https://example.invalid".as_ptr(),
+        version: c"1.0".as_ptr(),
+        get_extension: Some(host_get_ext),
+        request_restart: Some(host_noop),
+        request_process: Some(host_noop),
+        request_callback: Some(host_noop),
+    };
+
+    let inst = ClapInstance::new(&host);
+    assert_eq!(inst.by_name.len(), 28);
+
+    // 1. Non-finite text must be rejected across all new parameters (previously NaN cm2 produced
+    //    `"soft_palate":{"f32":null}` and broke state reload)
+    for name in [
+        "Rounding", "Lips Open", "Lip Protrude", "Jaw", "Tongue X", "Tongue Y", "Tongue Tip X", "Tongue Tip Y",
+        "Tongue Root", "Tip Curl", "Labiodental", "Lateral", "Soft Palate", "Larynx", "False Folds", "Ring",
+    ] {
+        for bad in ["NaN", "NaN cm2", "NaN cm", "NaN %", "inf", "-inf"] {
+            assert_eq!(inst.text_to_value(name, bad), None, "CLAP {name} accepted {bad:?}");
+        }
+    }
+
+    let frame_clap_state = |json: &[u8]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + json.len());
+        out.extend_from_slice(&(json.len() as u64).to_le_bytes());
+        out.extend_from_slice(json);
+        out
+    };
+    let parse_clap_state = |bytes: &[u8]| -> serde_json::Value {
+        let len = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+        assert_eq!(bytes.len(), 8 + len);
+        serde_json::from_slice(&bytes[8..]).unwrap()
+    };
+
+    // 2. Valid text parses -> flush -> save -> reload into a fresh instance
+    let sp_val = inst.text_to_value("Soft Palate", "0.65 cm2").expect("0.65 cm2 parses");
+    let rd_val = inst.text_to_value("Rounding", "80 %").expect("80 % parses");
+    let tt_val = inst.text_to_value("Tongue Tip Y", "8.80 cm").expect("8.80 cm parses");
+    inst.set_values(&[("Soft Palate", sp_val), ("Rounding", rd_val), ("Tongue Tip Y", tt_val)]);
+    let saved = inst.save();
+    let saved_val = parse_clap_state(&saved);
+    let saved_settings: Settings = serde_json::from_str(saved_val["fields"]["settings"].as_str().unwrap()).unwrap();
+    assert!(!saved_settings.tip_free, "moving Tongue Tip Y via CLAP flush pins tipFree in saved state");
+
+    let reloaded = ClapInstance::new(&host);
+    assert!(reloaded.load(&saved), "saved state must reload cleanly");
+    assert!((reloaded.get_value("Soft Palate") - sp_val).abs() < 1e-4);
+    assert!((reloaded.get_value("Rounding") - rd_val).abs() < 1e-4);
+    assert!((reloaded.get_value("Tongue Tip Y") - tt_val).abs() < 1e-4);
+
+    // 3. Load a released v0.2.1 12-param project into `reloaded` (which is dirty!) -> legacy 2D
+    //    handle poses survive without truncation, omitted params reset to neutral, and saving again
+    //    writes clean v2 state with empty `settings.artic`.
+    let v021_settings = serde_json::json!({
+        "version": 1,
+        "lyrics": "v021 song",
+        "body": { "female": 0.0, "child": 0.0 },
+        "mode": "play",
+        "artic": { "jaw": 2.55, "lipAp": -0.35, "lipWidth": 0.2, "velum": 1.35, "larynx": -1.6, "root": -0.95, "ttX": 7.4, "ttY": 9.2 },
+        "tipFree": false,
+        "voiced": true,
+        "f0": 130.8,
+        "startSyllable": 0
+    });
+    let v021_state = serde_json::json!({
+        "version": "0.2.1",
+        "params": {
+            "gain": { "f32": 0.0 },
+            "vibrato": { "f32": 35.0 },
+            "vibrato_rate": { "f32": 6.0 },
+            "breath": { "f32": 9.0 },
+            "pressed": { "f32": 0.5 },
+            "bright": { "f32": 0.25 },
+            "breathy": { "f32": 0.15 },
+            "rough": { "f32": 0.1 },
+            "fry": { "f32": 0.0 },
+            "glide": { "f32": 0.06 },
+            "ring": { "f32": 0.35 },
+            "restart": { "bool": true }
+        },
+        "fields": { "settings": v021_settings.to_string() }
+    });
+    // Dirty `Labiodental` and `Tongue X` before loading v0.2.1
+    reloaded.set_values(&[("Labiodental", 0.9), ("Tongue X", 1.0)]);
+    assert!(reloaded.load(&frame_clap_state(v021_state.to_string().as_bytes())), "v0.2.1 state loads cleanly");
+
+    let expect_plain = |name: &str, min: f64, max: f64, want: f64| {
+        let norm = reloaded.get_value(name);
+        // nih-plug exposes normalized [0, 1] over CLAP `clap_plugin_params`
+        let plain = min + norm * (max - min);
+        assert!((plain - want).abs() < 1e-4, "{name}: got {plain} (norm {norm}), expected {want}");
+    };
+    expect_plain("Jaw", -0.1, 2.6, 2.55);
+    expect_plain("Lips Open", -0.4, 2.4, -0.35);
+    expect_plain("Rounding", 0.0, 1.0, 0.8);
+    expect_plain("Soft Palate", -0.25, 1.4, 1.35);
+    expect_plain("Larynx", -1.6, 1.6, -1.6);
+    expect_plain("Tongue Root", -1.0, 1.0, -0.95);
+    expect_plain("Tongue Tip X", 3.5, 8.0, 7.4);
+    expect_plain("Tongue Tip Y", 5.0, 10.8, 9.2);
+    expect_plain("Ring", 0.0, 1.0, 0.35);
+    // Omitted params reset to neutral rather than inheriting dirty values
+    expect_plain("Labiodental", 0.0, 1.0, chimera::anatomy::human::NEUTRAL.labiodental);
+    expect_plain("Tongue X", 1.0, 4.8, chimera::anatomy::human::NEUTRAL.tb_x);
+
+    let resaved = parse_clap_state(&reloaded.save());
+    let resaved_settings: Settings = serde_json::from_str(resaved["fields"]["settings"].as_str().unwrap()).unwrap();
+    assert_eq!(resaved_settings.version, chimera_plugin::core::SETTINGS_VERSION);
+    assert!(resaved_settings.artic.is_empty());
+    assert!(!resaved_settings.tip_free);
+
+    // 4. Loading a state with `tipFree: true` clears the pin even though `params` restored first
+    let free_settings = serde_json::json!({ "version": 2, "mode": "play", "tipFree": true });
+    let mut free_state = resaved.clone();
+    free_state["fields"]["settings"] = serde_json::Value::String(free_settings.to_string());
+    assert!(reloaded.load(&frame_clap_state(free_state.to_string().as_bytes())));
+    let after_free = parse_clap_state(&reloaded.save());
+    let after_free_settings: Settings = serde_json::from_str(after_free["fields"]["settings"].as_str().unwrap()).unwrap();
+    assert!(after_free_settings.tip_free, "restoring tipFree=true overrides param callbacks during load");
+}
+
+/// Found by review: when a project restores while a UI parameter gesture is open, `Bridge` must
+/// re-assert the restored parameter value and close the stale gesture rather than letting an
+/// earlier edit win or stay open.
+#[test]
+fn stale_open_gesture_reasserts_restored_value_and_closes_on_restore() {
+    use chimera_plugin::bridge::{Bridge, ParamHost};
+    use std::sync::{Arc, Mutex};
+
+    struct RecordingHost(Arc<Mutex<Vec<String>>>);
+    impl ParamHost for RecordingHost {
+        fn begin(&self, id: &str) {
+            self.0.lock().unwrap().push(format!("begin {id}"));
+        }
+        fn set(&self, id: &str, plain: f32) {
+            self.0.lock().unwrap().push(format!("set {id}={plain:.2}"));
+        }
+        fn end(&self, id: &str) {
+            self.0.lock().unwrap().push(format!("end {id}"));
+        }
+        fn values(&self) -> Vec<(String, f32)> {
+            Vec::new()
+        }
+    }
+
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let cp = Arc::new(ChimeraParams::default());
+    let shared = Arc::new(Shared::default());
+    let _core = chimera_plugin::rebuild(&cp, &shared, cp.voice(), FS).unwrap();
+    let bridge = Bridge::new(cp.clone(), shared.clone(), Box::new(RecordingHost(log.clone())));
+    let rev = shared.revision.load(Ordering::Relaxed);
+
+    // User begins dragging jaw (gesture open, not yet ended)
+    bridge.command(&format!(r#"{{"rev":{rev},"type":"param","id":"jaw","value":2.1}}"#));
+    assert_eq!(*log.lock().unwrap(), ["begin jaw", "set jaw=2.10"]);
+    log.lock().unwrap().clear();
+
+    // Project restores (bumps revision, snapshots restored jaw = 0.60)
+    let _core2 = chimera_plugin::rebuild(&cp, &shared, cp.voice(), FS).unwrap();
+
+    // A stale param move from the pre-restore drag is dropped, and the stale open gesture
+    // re-asserts restored jaw=0.60 and closes
+    bridge.command(&format!(r#"{{"rev":{rev},"type":"param","id":"jaw","value":2.4}}"#));
+    assert_eq!(*log.lock().unwrap(), ["set jaw=0.60", "end jaw"]);
+
+    // A late paramEnd from the old drag is a no-op (no double-end)
+    log.lock().unwrap().clear();
+    bridge.command(&format!(r#"{{"rev":{rev},"type":"paramEnd","id":"jaw"}}"#));
+    assert!(log.lock().unwrap().is_empty());
 }

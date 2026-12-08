@@ -9,10 +9,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chimera_plugin::bridge::{Bridge, GripAction, ParamHost};
-use chimera_plugin::core::{ARTIC_PARAM_DEFS, Event, SETTINGS_VERSION, Settings, Shared, Transport, VoiceParams};
+use chimera_plugin::core::{Event, SETTINGS_VERSION, Settings, Shared, Transport, VoiceParams, artic_param_defs};
 use chimera_plugin::http::{IPC_SHIM, answer};
 use chimera_plugin::{ChimeraParams, migrate_state, rebuild};
 use nih_plug::params::internals::ParamPtr;
+use nih_plug::params::persist::PersistentField;
 use nih_plug::prelude::{Params, PluginState};
 use nih_plug::wrapper::state::ParamValue;
 
@@ -23,7 +24,7 @@ struct FakeHost {
     log: Arc<Mutex<Vec<String>>>,
     map: HashMap<String, ParamPtr>,
     /// `map`'s pointers point into this
-    _params: Arc<ChimeraParams>,
+    params: Arc<ChimeraParams>,
 }
 
 impl ParamHost for FakeHost {
@@ -32,9 +33,12 @@ impl ParamHost for FakeHost {
     }
     fn set(&self, id: &str, plain: f32) {
         // Clamp and snap just as `GuiHost` does through nih-plug.
-        // SAFETY: `_params` keeps the parameter pointers alive
+        // SAFETY: `params` keeps the parameter pointers alive
         let clamped = self.map.get(id).map_or(plain, |p| unsafe { p.preview_plain(p.preview_normalized(plain)) });
         self.values.lock().unwrap().insert(id.to_string(), clamped);
+        if id == "tongue_tip_x" || id == "tongue_tip_y" {
+            self.params.settings.set_tip_free(false);
+        }
     }
     fn end(&self, id: &str) {
         self.log.lock().unwrap().push(format!("end {id}"));
@@ -68,8 +72,12 @@ fn voice_params(v: &HashMap<String, f32>) -> VoiceParams {
         jaw: g("jaw"),
         tongue_x: g("tongue_x"),
         tongue_y: g("tongue_y"),
+        tongue_tip_x: g("tongue_tip_x"),
+        tongue_tip_y: g("tongue_tip_y"),
         tongue_root: g("tongue_root"),
         tip_curl: g("tip_curl"),
+        labiodental: g("labiodental"),
+        lateral: g("lateral"),
         soft_palate: g("soft_palate"),
         larynx: g("larynx"),
         false_folds: g("false_folds"),
@@ -90,7 +98,7 @@ fn main() {
     let defaults: HashMap<String, f32> = param_map.iter().map(|(id, p)| (id.clone(), unsafe { p.unmodulated_plain_value() })).collect();
     let log = Arc::new(Mutex::new(Vec::new()));
     let values = Arc::new(Mutex::new(defaults));
-    let host = FakeHost { values: values.clone(), log: log.clone(), map: param_map, _params: params.clone() };
+    let host = FakeHost { values: values.clone(), log: log.clone(), map: param_map, params: params.clone() };
     let initial = values.lock().unwrap().clone();
 
     let mut core = rebuild(&params, &shared, voice_params(&initial), fs).expect("a rate the engine runs at");
@@ -119,31 +127,34 @@ fn main() {
                     && let Ok(parsed) = serde_json::from_str::<Settings>(&raw)
                 {
                     let mut state = PluginState { version: String::new(), params: BTreeMap::new(), fields: BTreeMap::from([("settings".to_string(), raw)]) };
+                    let defs = artic_param_defs();
                     {
                         let vals = values.lock().unwrap();
                         for (id, v) in vals.iter() {
                             // A v1 project didn't save the new articulator host parameters: omit them so
                             // `migrate_state` populates them from `settings.artic` (or neutral).
-                            if parsed.version < SETTINGS_VERSION && ARTIC_PARAM_DEFS.iter().any(|d| d.id == id) {
+                            if parsed.version < SETTINGS_VERSION && defs.iter().any(|d| d.id == id) {
                                 continue;
                             }
                             state.params.insert(id.clone(), ParamValue::F32(*v));
                         }
                     }
                     migrate_state(&mut state);
-                    {
+                    let restored_list: Vec<(String, f32)> = {
                         let mut vals = values.lock().unwrap();
                         for (id, v) in &state.params {
                             if let ParamValue::F32(x) = v {
                                 vals.insert(id.clone(), *x);
                             }
                         }
-                    }
+                        vals.iter().map(|(k, v)| (k.clone(), *v)).collect()
+                    };
                     if let Some(migrated) = state.fields.get("settings").and_then(|j| serde_json::from_str::<Settings>(j).ok()) {
-                        *params.settings.write().unwrap() = migrated;
+                        params.settings.set(migrated);
                     }
                     let voice = voice_params(&values.lock().unwrap());
                     if let Some(rebuilt) = rebuild(&params, &shared, voice, fs) {
+                        *shared.restored_params.lock().unwrap() = restored_list;
                         core = rebuilt;
                     }
                 }
@@ -208,6 +219,9 @@ fn main() {
                 let _ = req.as_reader().read_to_string(&mut body);
                 if let Some((id, v)) = body.split_once('=') {
                     values.lock().unwrap().insert(id.to_string(), v.parse().unwrap_or(0.0));
+                    if id == "tongue_tip_x" || id == "tongue_tip_y" {
+                        params.settings.set_tip_free(false);
+                    }
                 }
                 let _ = req.respond(tiny_http::Response::empty(204));
             }
