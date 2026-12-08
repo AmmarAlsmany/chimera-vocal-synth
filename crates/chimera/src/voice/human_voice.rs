@@ -50,6 +50,9 @@ fn default_brightness() -> f64 {
 /// its 0.8 (hill-climb log, experiment 30).
 pub const DEFAULT_SOURCE: VoiceSource = VoiceSource { f0: 110.0, glide: 0.06, pressure: 7.2, breathiness: 0.15, tension: 0.5, fry: 0.0, roughness: 0.1, vibrato_depth: 0.0, vibrato_rate: 6.0, drift: 5.0, voiced: true, brightness: 0.25 };
 
+/// Default (and minimum) pitch glide time constant while a score controls pitch (s).
+pub const SCORE_GLIDE: f64 = 0.03;
+
 /// Vocal effort from the lung pressure (cmH₂O). The folds read 0.8 less than the lungs while the
 /// lungs' port took its share, so `(lungs − 3)/10` was this law on the same folds' pressure. The port's fix
 /// moves neither the folds' pressure nor their effort (hill-climb log, experiment 32).
@@ -254,6 +257,8 @@ pub struct HumanVoice {
     pub max_penetration: f64,
     /// pitch bend (ratio), on top of whatever sets the pitch
     pub bend: f64,
+    /// pitch glide time constant while a score controls pitch (s), floored at [`SCORE_GLIDE`]
+    pub score_glide: f64,
 }
 
 /// How many times the airway is oversampled at this output rate: the smallest factor that puts
@@ -319,6 +324,7 @@ impl HumanVoice {
             lim_release: exp(-1.0 / (0.2 * fs_out)),
             max_penetration: 0.1,
             bend: 1.0,
+            score_glide: SCORE_GLIDE,
         };
         let x = v.artic.x;
         v.airway.apply(&x, 0.0);
@@ -373,6 +379,16 @@ impl HumanVoice {
     /// breath/voice on (1) or off (0); intermediate values scale the pressure
     pub fn set_gate(&mut self, level: f64) {
         self.gate_target = clamp(level, 0.0, 1.5);
+    }
+
+    /// Jump the voice's instantaneous pitch to `hz * self.bend`, so a fresh note starting from
+    /// silence does not glide in from an unrelated resting pitch.
+    pub fn snap_f0(&mut self, hz: f64) {
+        let target = hz * self.bend;
+        if target.is_finite() && target > 0.0 {
+            self.f0 = target;
+            self.glottis.params.f0 = target;
+        }
     }
 
     fn apply_source(&mut self) {
@@ -594,7 +610,7 @@ impl HumanVoice {
         // gives wider, sharper-closing pulses, as in real phonation, not just more flow
         self.glottis.params.effort = effort_at(self.source.pressure * self.gate);
         // pitch glide
-        let g = js_max(0.002, if self.score_f0.is_some() { 0.03 } else { self.source.glide });
+        let g = if self.score_f0.is_some() { js_max(SCORE_GLIDE, self.score_glide) } else { js_max(0.002, self.source.glide) };
         self.f0 *= pow(f0_target * self.bend / self.f0, 1.0 - exp(-dt / g));
         self.glottis.params.f0 = self.f0;
         // smoothed mean flow per tract node (for particle speeds)

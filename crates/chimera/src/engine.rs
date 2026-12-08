@@ -121,6 +121,7 @@ impl Engine {
         // the performer's breath, not the voice's (which includes breath from the score)
         self.voice.set_gate(self.gate_level);
         self.voice.bend = prev.bend;
+        self.voice.score_glide = prev.score_glide;
         // the new voice's clock starts at zero: keep the beat's phase across the switch, and
         // queue again the hits the old voice's score was holding (built for the new body)
         self.beat.body = body;
@@ -140,6 +141,16 @@ impl Engine {
     /// Bend the voice's pitch by this ratio (1: none), on top of whatever it is singing.
     pub fn set_bend(&mut self, ratio: f64) {
         self.voice.bend = ratio;
+    }
+
+    /// Pitch glide time constant while a score controls pitch (s), floored at 30 ms.
+    pub fn set_score_glide(&mut self, seconds: f64) {
+        self.voice.score_glide = seconds;
+    }
+
+    /// Jump the voice's instantaneous pitch to `hz` (with the current bend applied).
+    pub fn snap_f0(&mut self, hz: f64) {
+        self.voice.snap_f0(hz);
     }
 
     pub fn set_gate(&mut self, level: f64) {
