@@ -8,16 +8,16 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
 
-use chimera::anatomy::human::{ArticKey, ArticPatch, BodyMix};
+use chimera::anatomy::human::{ArticKey, ArticPatch, BodyMix, NEUTRAL, rest_tip};
 use chimera::control::score::{Gesture, Label};
 use chimera::control::singer::{Singer, syllables_from};
 use chimera::engine::{Engine, SUB_BLOCK};
 use chimera::math::{exp, midi_to_hz, pow};
 use chimera::phonetics::Syllable;
-use chimera::phonetics::beatbox::{BEAT_PRESETS, BeatStep, parse_beat};
+use chimera::phonetics::beatbox::{BEAT_PRESETS, BeatStep, beat_ready, parse_beat};
 use chimera::phonetics::sing::LiveSyllable;
 use chimera::phonetics::syllables::lyrics_to_syllables;
-use chimera::voice::human_voice::{HumanVoice, SourcePatch, TELE_LABELS, VoiceTelemetry};
+use chimera::voice::human_voice::{DEFAULT_SOURCE, HumanVoice, SourcePatch, TELE_LABELS, VoiceTelemetry};
 use serde::{Deserialize, Serialize};
 
 use crate::close_mic::CloseMic;
@@ -147,15 +147,96 @@ struct Hum {
     accent: f64,
 }
 
+/// Current [`Settings`] schema version. Version 2 moves the Play-mode mouth, tongue and throat
+/// articulators out of `Settings.artic` into host parameters (keeping `ttX`/`ttY` and `tip_free`).
+pub const SETTINGS_VERSION: u32 = 2;
+
+/// A missing `version` field in legacy JSON deserializes as v1 so migration still runs.
+fn legacy_settings_version() -> u32 {
+    1
+}
+
+/// Metadata for a host-automatable articulator parameter: permanent ID, engine key, range,
+/// neutral default, and whether the host parameter is inverted (`1 - value`, for Rounding).
+#[derive(Clone, Copy, Debug)]
+pub struct ArticParamDef {
+    pub id: &'static str,
+    pub key: ArticKey,
+    pub min: f32,
+    pub max: f32,
+    pub default: f32,
+    pub invert: bool,
+}
+
+impl ArticParamDef {
+    /// Convert an engine articulator value to its clamped host parameter value.
+    pub fn from_artic(self, val: f64) -> f32 {
+        let p = if self.invert { 1.0 - val } else { val };
+        (p as f32).clamp(self.min, self.max)
+    }
+
+    /// Convert a host parameter value to its engine articulator value.
+    pub fn to_artic(self, param: f32) -> f64 {
+        if self.invert { 1.0 - param as f64 } else { param as f64 }
+    }
+}
+
+/// The 11 Play-mode mouth, tongue and throat host parameters added in Settings v2.
+/// Ranges match the page's encoder ranges (`VoiceControls.tsx`) and `ARTIC_SPECS` for `tbX`/`tbY`.
+pub const ARTIC_PARAM_DEFS: [ArticParamDef; 11] = [
+    ArticParamDef { id: "rounding", key: ArticKey::LipWidth, min: 0.0, max: 1.0, default: (1.0 - NEUTRAL.lip_width) as f32, invert: true },
+    ArticParamDef { id: "lips_open", key: ArticKey::LipAp, min: -0.3, max: 2.2, default: NEUTRAL.lip_ap as f32, invert: false },
+    ArticParamDef { id: "lip_protrude", key: ArticKey::LipProt, min: -0.1, max: 1.4, default: NEUTRAL.lip_prot as f32, invert: false },
+    ArticParamDef { id: "jaw", key: ArticKey::Jaw, min: 0.0, max: 2.4, default: NEUTRAL.jaw as f32, invert: false },
+    ArticParamDef { id: "tongue_x", key: ArticKey::TbX, min: 1.0, max: 4.8, default: NEUTRAL.tb_x as f32, invert: false },
+    ArticParamDef { id: "tongue_y", key: ArticKey::TbY, min: 4.8, max: 9.2, default: NEUTRAL.tb_y as f32, invert: false },
+    ArticParamDef { id: "tongue_root", key: ArticKey::Root, min: -0.9, max: 0.9, default: NEUTRAL.root as f32, invert: false },
+    ArticParamDef { id: "tip_curl", key: ArticKey::TtCurl, min: 0.0, max: 1.0, default: NEUTRAL.tt_curl as f32, invert: false },
+    ArticParamDef { id: "soft_palate", key: ArticKey::Velum, min: -0.25, max: 1.2, default: NEUTRAL.velum as f32, invert: false },
+    ArticParamDef { id: "larynx", key: ArticKey::Larynx, min: -1.5, max: 1.5, default: NEUTRAL.larynx as f32, invert: false },
+    ArticParamDef { id: "false_folds", key: ArticKey::Ventricular, min: 0.0, max: 1.0, default: NEUTRAL.ventricular as f32, invert: false },
+];
+
+/// The pre-existing `ring` host parameter (Sing's Ring / Play's Twang: `ArticKey::Epilarynx`).
+pub const RING_PARAM_DEF: ArticParamDef = ArticParamDef { id: "ring", key: ArticKey::Epilarynx, min: 0.0, max: 1.0, default: NEUTRAL.epilarynx as f32, invert: false };
+
+/// Whether `k` is owned by a host parameter rather than `Settings.artic`.
+pub fn is_param_artic(k: ArticKey) -> bool {
+    k == RING_PARAM_DEF.key || ARTIC_PARAM_DEFS.iter().any(|d| d.key == k)
+}
+
+/// Remove all host-parameterized keys from `patch`, leaving only non-parameter keys (such as `ttX`/`ttY`).
+pub fn strip_param_artics(patch: &mut ArticPatch) {
+    patch.values[RING_PARAM_DEF.key.index()] = None;
+    for def in ARTIC_PARAM_DEFS {
+        patch.values[def.key.index()] = None;
+    }
+}
+
+/// Keep only the non-parameterized tongue-tip keys (`TtX`, `TtY`) with finite values.
+pub fn filter_tip_artic(patch: &ArticPatch) -> ArticPatch {
+    let mut out = ArticPatch::default();
+    for k in [ArticKey::TtX, ArticKey::TtY] {
+        if let Some(x) = patch.get(k)
+            && x.is_finite()
+        {
+            out.set(k, x);
+        }
+    }
+    out
+}
+
 /// What a project saves besides the host parameters.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
+    #[serde(default = "legacy_settings_version")]
     pub version: u32,
     pub lyrics: String,
     pub body: BodyMix,
     pub mode: Mode,
-    /// the articulators changed from neutral
+    /// non-parameter articulators changed from rest (`ttX`, `ttY` when `tip_free` is false).
+    /// Version 1 projects also stored mouth/tongue/throat posture here; see `migrate_state`.
     pub artic: ArticPatch,
     pub tip_free: bool,
     pub voiced: bool,
@@ -169,7 +250,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { version: 1, lyrics: DEFAULT_LYRICS.to_string(), body: BodyMix::MALE, mode: Mode::Sing, artic: ArticPatch::default(), tip_free: true, voiced: true, f0: 110.0, start_syllable: 0, speech: SpeechSettings::default(), beat: BeatSettings::default() }
+        Settings { version: SETTINGS_VERSION, lyrics: DEFAULT_LYRICS.to_string(), body: BodyMix::MALE, mode: Mode::Sing, artic: ArticPatch::default(), tip_free: true, voiced: true, f0: 110.0, start_syllable: 0, speech: SpeechSettings::default(), beat: BeatSettings::default() }
     }
 }
 
@@ -189,6 +270,49 @@ pub struct VoiceParams {
     pub restart: bool,
     /// MIDI channels 1–15 are MPE note channels, each with its own bend and slide
     pub mpe: bool,
+    /// Play-mode mouth, tongue and throat articulators (in host parameter units)
+    pub rounding: f32,
+    pub lips_open: f32,
+    pub lip_protrude: f32,
+    pub jaw: f32,
+    pub tongue_x: f32,
+    pub tongue_y: f32,
+    pub tongue_root: f32,
+    pub tip_curl: f32,
+    pub soft_palate: f32,
+    pub larynx: f32,
+    pub false_folds: f32,
+}
+
+impl Default for VoiceParams {
+    fn default() -> Self {
+        let s = DEFAULT_SOURCE;
+        VoiceParams {
+            vibrato: 35.0,
+            vibrato_rate: s.vibrato_rate as f32,
+            breath: s.pressure as f32,
+            pressed: s.tension as f32,
+            bright: s.brightness as f32,
+            breathy: s.breathiness as f32,
+            rough: s.roughness as f32,
+            fry: s.fry as f32,
+            glide: s.glide as f32,
+            ring: NEUTRAL.epilarynx as f32,
+            restart: true,
+            mpe: true,
+            rounding: (1.0 - NEUTRAL.lip_width) as f32,
+            lips_open: NEUTRAL.lip_ap as f32,
+            lip_protrude: NEUTRAL.lip_prot as f32,
+            jaw: NEUTRAL.jaw as f32,
+            tongue_x: NEUTRAL.tb_x as f32,
+            tongue_y: NEUTRAL.tb_y as f32,
+            tongue_root: NEUTRAL.root as f32,
+            tip_curl: NEUTRAL.tt_curl as f32,
+            soft_palate: NEUTRAL.velum as f32,
+            larynx: NEUTRAL.larynx as f32,
+            false_folds: NEUTRAL.ventricular as f32,
+        }
+    }
 }
 
 /// What the host says about the transport this block.
@@ -576,6 +700,9 @@ pub struct Core {
     params: VoiceParams,
     /// the Hold breath toggle (Play)
     hold: bool,
+    /// pinned tongue tip (Play, used when `tip_free` is false)
+    tip: (f64, f64),
+    tip_free: bool,
     /// keys down in Play, oldest first
     play_keys: Vec<u8>,
     /// keys down per owner, as bit masks: a pitch lifts when its last owner lets go
@@ -664,12 +791,19 @@ impl Core {
         singer.body = settings.body;
         let _ = singer.set_syllables(syllables_from(&prepared.syllables));
         singer.set_cursor(settings.start_syllable);
+        let rest = rest_tip(NEUTRAL.jaw, NEUTRAL.tb_x, NEUTRAL.tb_y);
+        let tip = (
+            settings.artic.get(ArticKey::TtX).filter(|x| x.is_finite()).unwrap_or(rest.x),
+            settings.artic.get(ArticKey::TtY).filter(|x| x.is_finite()).unwrap_or(rest.y),
+        );
         let mut core = Core {
             engine,
             singer,
             mode: settings.mode,
             params,
             hold: false,
+            tip,
+            tip_free: settings.tip_free,
             play_keys: Vec::with_capacity(128),
             host_keys: 0,
             ui_keys: 0,
@@ -716,7 +850,6 @@ impl Core {
             tele_every: (sample_rate / TELEMETRY_RATE) as i64,
         };
         core.engine.set_source(&SourcePatch { f0: Some(settings.f0), voiced: Some(settings.voiced), ..Default::default() });
-        core.engine.set_artic(&settings.artic, Some(settings.tip_free));
         core.engine.set_beat_steps(&settings.beat.steps);
         core.engine.set_beat_tempo(Some(settings.beat.bpm), Some(settings.beat.swing));
         core.apply_params();
@@ -763,10 +896,63 @@ impl Core {
             glide: Some(p.glide as f64),
             ..Default::default()
         });
-        self.engine.set_artic(&ArticPatch::default().with(ArticKey::Epilarynx, p.ring as f64), None);
+        self.apply_artic();
         self.glide_expression();
         // the MPE switch changes which channels bend what
         self.update_bend();
+    }
+
+    /// Apply the authoritative base articulation for the current mode.
+    ///
+    /// - In `Play`, every mouth, tongue and throat host parameter (plus the pinned tongue tip when
+    ///   `!tip_free`) drives the airway directly.
+    /// - In `Sing` and `Speak`, the base stays neutral so a held Play posture or automation lane
+    ///   never fights planned gestures or leaves the soft palate open during oral sounds.
+    /// - In `Beatbox`, the base is the body's ready posture (`beat_ready`), without mutating Play's
+    ///   host parameters.
+    /// - `ring` (epilarynx) applies in every mode: Sing exposes it as Ring and Play as Twang.
+    fn apply_artic(&mut self) {
+        let p = self.params;
+        let mut a = ArticPatch::default();
+        for k in ArticKey::ALL {
+            a.set(k, NEUTRAL.get(k));
+        }
+        let tip_free = match self.mode {
+            Mode::Play => {
+                a.set(ArticKey::LipWidth, 1.0 - p.rounding as f64);
+                a.set(ArticKey::LipAp, p.lips_open as f64);
+                a.set(ArticKey::LipProt, p.lip_protrude as f64);
+                a.set(ArticKey::Jaw, p.jaw as f64);
+                a.set(ArticKey::TbX, p.tongue_x as f64);
+                a.set(ArticKey::TbY, p.tongue_y as f64);
+                a.set(ArticKey::Root, p.tongue_root as f64);
+                a.set(ArticKey::TtCurl, p.tip_curl as f64);
+                a.set(ArticKey::Velum, p.soft_palate as f64);
+                a.set(ArticKey::Larynx, p.larynx as f64);
+                a.set(ArticKey::Ventricular, p.false_folds as f64);
+                if !self.tip_free {
+                    a.set(ArticKey::TtX, self.tip.0);
+                    a.set(ArticKey::TtY, self.tip.1);
+                }
+                self.tip_free
+            }
+            Mode::Sing | Mode::Speak => true,
+            Mode::Beatbox => {
+                a.merge(&beat_ready(self.engine.info().body));
+                true
+            }
+        };
+        if tip_free {
+            let rest = rest_tip(
+                a.get(ArticKey::Jaw).unwrap_or(NEUTRAL.jaw),
+                a.get(ArticKey::TbX).unwrap_or(NEUTRAL.tb_x),
+                a.get(ArticKey::TbY).unwrap_or(NEUTRAL.tb_y),
+            );
+            a.set(ArticKey::TtX, rest.x);
+            a.set(ArticKey::TtY, rest.y);
+        }
+        a.set(ArticKey::Epilarynx, p.ring as f64);
+        self.engine.set_artic(&a, Some(tip_free));
     }
 
     /// The engine's bend: the key's transposition, the wheel, and the sounding note's own bend.
@@ -1073,6 +1259,8 @@ impl Core {
             self.engine.install_voice(&mut voice, body);
             self.singer.body = body;
             p.retired_voice = Some(voice);
+            // Beatbox's ready posture depends on the body
+            self.apply_artic();
         }
         if let Some(syllables) = p.syllables.take() {
             p.retired_syllables = Some(self.singer.set_syllables(syllables));
@@ -1105,9 +1293,22 @@ impl Core {
             p.source = SourcePatch::default();
         }
         if !p.artic.is_empty() || p.tip_free.is_some() {
-            self.engine.set_artic(&p.artic, p.tip_free);
+            if let Some(x) = p.artic.get(ArticKey::TtX)
+                && x.is_finite()
+            {
+                self.tip.0 = x;
+            }
+            if let Some(y) = p.artic.get(ArticKey::TtY)
+                && y.is_finite()
+            {
+                self.tip.1 = y;
+            }
+            if let Some(t) = p.tip_free {
+                self.tip_free = t;
+            }
             p.artic = ArticPatch::default();
             p.tip_free = None;
+            self.apply_artic();
         }
         if let Some(hold) = p.hold.take() {
             self.hold = hold;

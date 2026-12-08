@@ -11,14 +11,14 @@ use chimera::anatomy::human::{ArticPatch, BodyMix};
 use chimera::control::beat_player::BeatPlayer;
 use chimera::control::score::Label;
 use chimera::engine::{Engine, default_f0};
-use chimera::phonetics::beatbox::{BeatStep, beat_ready};
+use chimera::phonetics::beatbox::BeatStep;
 use chimera::phonetics::syllables::lyrics_to_syllables;
 use chimera::voice::human_voice::{SourcePatch, TELE_LABELS};
 use nih_plug::params::internals::ParamPtr;
 use nih_plug::prelude::{GuiContext, Params};
 use serde::Deserialize;
 
-use crate::core::{MIN_SAMPLE_RATE, Mode, Shared, UiNote};
+use crate::core::{MIN_SAMPLE_RATE, Mode, Shared, UiNote, filter_tip_artic};
 use crate::speech::{plan_lines, plan_pad};
 use crate::{ChimeraParams, g2p};
 
@@ -387,32 +387,27 @@ impl Bridge {
                 shared.send_speech(plan_lines(&speech, body, g2p()), false);
             }
             Command::Mode { mode } => {
-                let mut s = settings();
-                s.mode = mode;
-                // a beatboxer waits with the jaw nearly closed: part of the same change, so that a
-                // note held in the old mode or a restore can't come between them
-                let ready = (mode == Mode::Beatbox).then(|| beat_ready(s.body));
-                if let Some(ready) = &ready {
-                    s.artic.merge(ready);
-                }
-                drop(s);
-                shared.edit(|p| {
-                    p.mode = Some(mode);
-                    if let Some(ready) = &ready {
-                        p.artic.merge(ready);
-                    }
-                });
+                settings().mode = mode;
+                // Beatbox's ready posture lives in `Core::apply_artic` so switching modes never
+                // overwrites Play's host parameters or `Settings.artic`.
+                shared.edit(|p| p.mode = Some(mode));
             }
             Command::Artic { values, tip_free } => {
+                // Mouth, tongue and throat posture belong to host parameters; only tongue-tip
+                // coordinates (`ttX`/`ttY`) and `tip_free` travel through `artic`.
+                let tip = filter_tip_artic(&values);
+                if tip.is_empty() && tip_free.is_none() {
+                    return;
+                }
                 {
                     let mut s = settings();
-                    s.artic.merge(&values);
+                    s.artic.merge(&tip);
                     if let Some(t) = tip_free {
                         s.tip_free = t;
                     }
                 }
                 shared.edit(|p| {
-                    p.artic.merge(&values);
+                    p.artic.merge(&tip);
                     if tip_free.is_some() {
                         p.tip_free = tip_free;
                     }

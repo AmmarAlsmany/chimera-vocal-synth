@@ -13,7 +13,7 @@ use std::sync::atomic::Ordering;
 const FS: f64 = 44100.0;
 
 fn params() -> VoiceParams {
-    VoiceParams { vibrato: 35.0, vibrato_rate: 6.0, breath: 8.0, pressed: 0.5, bright: 0.25, breathy: 0.15, rough: 0.1, fry: 0.0, glide: 0.06, ring: 0.0, restart: true, mpe: true }
+    VoiceParams { breath: 8.0, ..VoiceParams::default() }
 }
 
 fn syllables(text: &str) -> Vec<Syllable> {
@@ -407,7 +407,8 @@ fn a_restored_project_comes_back() {
         lyrics: "one two three".into(),
         body: BodyMix::CHILD,
         mode: Mode::Play,
-        artic: ArticPatch::default().with(ArticKey::Jaw, 1.7),
+        artic: ArticPatch::default().with(ArticKey::TtX, 6.2).with(ArticKey::TtY, 8.1),
+        tip_free: false,
         voiced: false,
         f0: 333.0,
         start_syllable: 2,
@@ -415,16 +416,22 @@ fn a_restored_project_comes_back() {
     };
     // through the JSON the host stores
     let settings: Settings = serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
-    let c = core_with(&settings, &shared);
+    let prepared = Prepared::of(&settings, &shared);
+    shared.restart(FS);
+    let restored_params = VoiceParams { jaw: 1.7, ..params() };
+    let c = Core::new(FS, &settings, &prepared, restored_params, &shared);
+    shared.adopt(prepared);
     let v = c.engine().voice();
     assert_eq!(c.engine().info().body, BodyMix::CHILD);
     assert_eq!(v.source.f0, 333.0);
     assert!(!v.source.voiced);
-    assert_eq!(v.artic.target.jaw, 1.7);
+    assert_eq!(v.artic.target.jaw, 1.7f32 as f64);
+    assert!(!v.artic.tip_free);
+    assert_eq!((v.artic.target.tt_x, v.artic.target.tt_y), (6.2, 8.1));
     assert_eq!(c.singer().cursor(), 2);
     // and a project saved by an older build, with less in it, still loads
     let old: Settings = serde_json::from_str(r#"{"version":1,"lyrics":"la"}"#).unwrap();
-    assert_eq!((old.lyrics.as_str(), old.voiced, old.f0), ("la", true, 110.0));
+    assert_eq!((old.version, old.lyrics.as_str(), old.voiced, old.f0), (1, "la", true, 110.0));
     assert_eq!(Settings::default().lyrics, DEFAULT_LYRICS);
 }
 
@@ -1218,7 +1225,8 @@ fn a_beat_is_saved_with_the_project() {
     assert_eq!(back, edited);
 }
 
-/// The mode and the posture are one command, so a stale one changes neither.
+/// Entering Beatbox applies its ready posture in `Core` on the same mode change, without
+/// overwriting Play's `jaw` host parameter or `Settings.artic`.
 #[test]
 fn entering_beatbox_sets_its_posture_in_the_same_command() {
     use chimera::phonetics::beatbox::beat_ready;
@@ -1239,22 +1247,20 @@ fn entering_beatbox_sets_its_posture_in_the_same_command() {
     let bridge = Bridge::new(params.clone(), shared.clone(), Box::new(Host));
     let mut c = chimera_plugin::rebuild(&params, &shared, params.voice(), FS).unwrap();
     let rev = shared.revision.load(Ordering::Relaxed);
-    let jaw = |s: &Settings| s.artic.get(ArticKey::Jaw);
-    let ready = beat_ready(BodyMix::MALE).get(ArticKey::Jaw);
-    assert_ne!(jaw(&params.settings.read().unwrap()), ready);
+    let ready = beat_ready(BodyMix::MALE).get(ArticKey::Jaw).unwrap();
+    assert_ne!(c.engine().voice().artic.target.jaw, ready);
     // from before a restore: neither happens
     shared.restart(FS);
     bridge.command(&format!(r#"{{"rev":{rev},"type":"mode","mode":"beatbox"}}"#));
     assert_eq!(params.settings.read().unwrap().mode, Mode::Sing);
-    assert_ne!(jaw(&params.settings.read().unwrap()), ready);
-    // current: both, and the audio thread gets both at once
+    // current: mode changes and the audio thread applies beat_ready immediately
     let rev = shared.revision.load(Ordering::Relaxed);
     bridge.command(&format!(r#"{{"rev":{rev},"type":"mode","mode":"beatbox"}}"#));
     assert_eq!(params.settings.read().unwrap().mode, Mode::Beatbox);
-    assert_eq!(jaw(&params.settings.read().unwrap()), ready);
+    assert!(params.settings.read().unwrap().artic.is_empty(), "entering Beatbox must not pollute Settings.artic");
     c.begin_block(&params.voice(), Transport::default(), &shared);
     assert_eq!(c.latency_samples(), (BEAT_LATENCY * FS).round() as u32);
-    assert_eq!(c.engine().voice().artic.target.jaw, ready.unwrap());
+    assert_eq!(c.engine().voice().artic.target.jaw, ready);
     // the beat's commands reach the settings and the sequencer
     bridge.command(&format!(r#"{{"rev":{rev},"type":"beat","steps":[{{"id":"B"}},null,{{"id":"m","note":43}}],"preset":"Mine","bpm":99,"swing":0.2}}"#));
     bridge.command(&format!(r#"{{"rev":{rev},"type":"mic","on":false}}"#));
@@ -1399,4 +1405,335 @@ fn clipboard_shortcuts_reach_the_editor() {
         bridge.command(&format!(r#"{{"rev":{rev},"type":"edit","action":"{action}"}}"#));
     }
     assert_eq!(*seen.lock().unwrap(), [EditAction::Cut, EditAction::Copy, EditAction::Paste, EditAction::SelectAll]);
+}
+
+// ---------------------------------------------------------------- Play-mode articulator automation
+
+#[test]
+fn automating_every_articulator_parameter_moves_the_engine_in_play() {
+    use chimera_plugin::core::{ARTIC_PARAM_DEFS, RING_PARAM_DEF};
+    use nih_plug::prelude::Params;
+
+    let cp = ChimeraParams::default();
+    assert_eq!(cp.voice(), VoiceParams::default(), "VoiceParams::default matches ChimeraParams::default");
+
+    let map: std::collections::HashMap<_, _> = cp.param_map().into_iter().map(|(id, ptr, _)| (id, ptr)).collect();
+    // Every articulator parameter exists with matching defaults, bounds, and clean string round-trips
+    for def in ARTIC_PARAM_DEFS.into_iter().chain(std::iter::once(RING_PARAM_DEF)) {
+        let ptr = map.get(def.id).unwrap_or_else(|| panic!("missing host parameter {}", def.id));
+        // SAFETY: `cp` outlives `map`
+        let (default, min, max) = unsafe { (ptr.default_plain_value(), ptr.preview_plain(0.0), ptr.preview_plain(1.0)) };
+        assert!((default - def.default).abs() < 1e-6, "{}: default {default} != {}", def.id, def.default);
+        assert!((min - def.min).abs() < 1e-5, "{}: min {min} != {}", def.id, def.min);
+        assert!((max - def.max).abs() < 1e-5, "{}: max {max} != {}", def.id, def.max);
+        for norm in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+            let (formatted, parsed) = unsafe {
+                let s = ptr.normalized_value_to_string(norm, true);
+                let p = ptr.string_to_normalized_value(&s);
+                (s, p)
+            };
+            let parsed = parsed.unwrap_or_else(|| panic!("{}: couldn't parse {formatted:?}", def.id));
+            assert!((parsed - norm).abs() < 0.05, "{}: {norm} -> {formatted:?} -> {parsed}", def.id);
+        }
+    }
+    // Soft palate also accepts "Shut"
+    let sp = map["soft_palate"];
+    let shut_plain = unsafe {
+        let shut = sp.string_to_normalized_value("Shut").expect("Shut parses");
+        sp.preview_plain(shut)
+    };
+    assert!((shut_plain - chimera::anatomy::human::NEUTRAL.velum as f32).abs() < 1e-5);
+
+    // Automating every one of the 12 articulator parameters moves the engine's articulator in Play
+    let shared = Shared::default();
+    let mut c = core_with(&Settings { mode: Mode::Play, ..Default::default() }, &shared);
+    let moved = VoiceParams {
+        rounding: 0.85,
+        lips_open: 1.9,
+        lip_protrude: 1.1,
+        jaw: 2.0,
+        tongue_x: 3.9,
+        tongue_y: 8.1,
+        tongue_root: -0.6,
+        tip_curl: 0.75,
+        soft_palate: 0.9,
+        larynx: -1.1,
+        ring: 0.7,
+        false_folds: 0.65,
+        ..params()
+    };
+    run_with(&mut c, &shared, &moved, &[(0, on(57))], (FS * 0.25) as usize, |_| 256);
+    let t = c.engine().voice().artic.target;
+    let x = c.engine().voice().artic.x;
+    let check_artic = |k: ArticKey, want: f64| {
+        assert!((t.get(k) - want).abs() < 1e-5, "{k:?} target {} != {want}", t.get(k));
+        assert!((x.get(k) - want).abs() < 0.15, "{k:?} live x {} did not track {want}", x.get(k));
+    };
+    check_artic(ArticKey::LipWidth, 1.0 - 0.85);
+    check_artic(ArticKey::LipAp, 1.9);
+    check_artic(ArticKey::LipProt, 1.1);
+    check_artic(ArticKey::Jaw, 2.0);
+    check_artic(ArticKey::TbX, 3.9);
+    check_artic(ArticKey::TbY, 8.1);
+    check_artic(ArticKey::Root, -0.6);
+    check_artic(ArticKey::TtCurl, 0.75);
+    check_artic(ArticKey::Velum, 0.9);
+    check_artic(ArticKey::Larynx, -1.1);
+    check_artic(ArticKey::Epilarynx, 0.7);
+    check_artic(ArticKey::Ventricular, 0.65);
+}
+
+#[test]
+fn v1_project_migrates_posture_to_host_parameters_and_empty_loads_at_neutral() {
+    use chimera::anatomy::human::NEUTRAL;
+    use chimera_plugin::core::{ARTIC_PARAM_DEFS, SETTINGS_VERSION};
+    use chimera_plugin::migrate_state;
+    use nih_plug::prelude::PluginState;
+    use nih_plug::wrapper::state::ParamValue;
+    use std::collections::BTreeMap;
+
+    let f32_param = |state: &PluginState, id: &str| match state.params.get(id) {
+        Some(ParamValue::F32(v)) => *v,
+        other => panic!("expected F32 for {id}, got {other:?}"),
+    };
+
+    // 1. A project saved by v0.2.1 (Settings v1) with a custom Play posture and pinned tongue tip
+    let v1_settings = serde_json::json!({
+        "version": 1,
+        "lyrics": "saved words",
+        "body": { "female": 0.5, "child": 0.0 },
+        "mode": "play",
+        "artic": {
+            "jaw": 2.55,        // above knob max 2.4 (possible from 2D face handle): clamped to 2.4
+            "lipWidth": 0.2,    // rounding = 0.8
+            "lipAp": 1.6,
+            "lipProt": 0.9,
+            "tbX": 3.7,
+            "tbY": 7.9,
+            "root": -0.5,
+            "ttCurl": 0.4,
+            "velum": 0.6,
+            "larynx": -0.8,
+            "ventricular": 0.3,
+            "epilarynx": 0.9,   // ignored because `ring` already exists in state.params
+            "ttX": 6.1,
+            "ttY": 8.2
+        },
+        "tipFree": false,
+        "voiced": true,
+        "f0": 220.0,
+        "startSyllable": 0
+    });
+    let mut state = PluginState {
+        version: "0.2.1".into(),
+        params: BTreeMap::from([("ring".into(), ParamValue::F32(0.4)), ("breath".into(), ParamValue::F32(9.0))]),
+        fields: BTreeMap::from([("settings".into(), v1_settings.to_string())]),
+    };
+    migrate_state(&mut state);
+
+    assert!((f32_param(&state, "jaw") - 2.4).abs() < 1e-6, "clamped to knob max");
+    assert!((f32_param(&state, "rounding") - 0.8).abs() < 1e-6);
+    assert!((f32_param(&state, "lips_open") - 1.6).abs() < 1e-6);
+    assert!((f32_param(&state, "lip_protrude") - 0.9).abs() < 1e-6);
+    assert!((f32_param(&state, "tongue_x") - 3.7).abs() < 1e-6);
+    assert!((f32_param(&state, "tongue_y") - 7.9).abs() < 1e-6);
+    assert!((f32_param(&state, "tongue_root") - (-0.5)).abs() < 1e-6);
+    assert!((f32_param(&state, "tip_curl") - 0.4).abs() < 1e-6);
+    assert!((f32_param(&state, "soft_palate") - 0.6).abs() < 1e-6);
+    assert!((f32_param(&state, "larynx") - (-0.8)).abs() < 1e-6);
+    assert!((f32_param(&state, "false_folds") - 0.3).abs() < 1e-6);
+    assert!((f32_param(&state, "ring") - 0.4).abs() < 1e-6, "v1 ring param wins over settings.artic.epilarynx");
+
+    let migrated: Settings = serde_json::from_str(&state.fields["settings"]).unwrap();
+    assert_eq!(migrated.version, SETTINGS_VERSION);
+    assert!(!migrated.tip_free);
+    assert_eq!(migrated.artic.get(ArticKey::TtX), Some(6.1));
+    assert_eq!(migrated.artic.get(ArticKey::TtY), Some(8.2));
+    assert_eq!(migrated.artic.get(ArticKey::Jaw), None, "migrated keys stripped from Settings.artic");
+    assert_eq!(migrated.artic.get(ArticKey::Epilarynx), None);
+
+    // Running migration again is a no-op
+    let once = state.clone();
+    migrate_state(&mut state);
+    assert_eq!(serde_json::to_string(&state).unwrap(), serde_json::to_string(&once).unwrap());
+
+    // 2. A v1 project with NO posture (and even missing `version`) explicitly populates every new
+    // parameter at neutral, so loading into a dirty instance resets it to neutral.
+    let mut empty = PluginState {
+        version: "0.2.1".into(),
+        params: BTreeMap::from([("ring".into(), ParamValue::F32(0.0))]),
+        fields: BTreeMap::from([("settings".into(), r#"{"lyrics":"hi","artic":{}}"#.into())]),
+    };
+    migrate_state(&mut empty);
+    for def in ARTIC_PARAM_DEFS {
+        assert!((f32_param(&empty, def.id) - def.default).abs() < 1e-6, "{} should be neutral {}", def.id, def.default);
+    }
+    let migrated_empty: Settings = serde_json::from_str(&empty.fields["settings"]).unwrap();
+    assert_eq!(migrated_empty.version, SETTINGS_VERSION);
+
+    // 3. A v1 project with epilarynx in Settings.artic and no `ring` param migrates it into `ring`
+    let mut no_ring = PluginState {
+        version: "0.1.0".into(),
+        params: BTreeMap::new(),
+        fields: BTreeMap::from([("settings".into(), r#"{"version":1,"artic":{"epilarynx":0.65}}"#.into())]),
+    };
+    migrate_state(&mut no_ring);
+    assert!((f32_param(&no_ring, "ring") - 0.65).abs() < 1e-6);
+
+    // 4. A v2 project keeps its saved parameter values untouched
+    let mut v2 = PluginState {
+        version: "0.2.1".into(),
+        params: BTreeMap::from([("jaw".into(), ParamValue::F32(1.9)), ("rounding".into(), ParamValue::F32(0.1))]),
+        fields: BTreeMap::from([("settings".into(), format!(r#"{{"version":{SETTINGS_VERSION},"artic":{{"jaw":0.2}}}}"#))]),
+    };
+    migrate_state(&mut v2);
+    assert!((f32_param(&v2, "jaw") - 1.9).abs() < 1e-6);
+    assert!((f32_param(&v2, "rounding") - 0.1).abs() < 1e-6);
+    assert!((f32_param(&v2, "lips_open") - NEUTRAL.lip_ap as f32).abs() < 1e-6);
+}
+
+#[test]
+fn ring_and_twang_share_one_source_of_truth_and_never_clobber_each_other() {
+    use chimera_plugin::bridge::{Bridge, ParamHost};
+    use std::sync::Arc;
+    struct Host;
+    impl ParamHost for Host {
+        fn begin(&self, _: &str) {}
+        fn set(&self, _: &str, _: f32) {}
+        fn end(&self, _: &str) {}
+        fn values(&self) -> Vec<(String, f32)> {
+            Vec::new()
+        }
+    }
+
+    let cp = Arc::new(ChimeraParams::default());
+    let shared = Arc::new(Shared::default());
+    let bridge = Bridge::new(cp.clone(), shared.clone(), Box::new(Host));
+    let mut c = chimera_plugin::rebuild(&cp, &shared, cp.voice(), FS).unwrap();
+    let rev = shared.revision.load(Ordering::Relaxed);
+
+    // Enter Play and set Ring/Twang via the single `ring` host parameter
+    bridge.command(&format!(r#"{{"rev":{rev},"type":"mode","mode":"play"}}"#));
+    let with_ring = VoiceParams { ring: 0.8, ..params() };
+    run_with(&mut c, &shared, &with_ring, &[], 256, |_| 256);
+    assert!((c.engine().voice().artic.target.epilarynx - 0.8).abs() < 1e-6);
+
+    // An `artic` command carrying host-parameterized keys (epilarynx, jaw) is ignored, while
+    // tongue-tip keys (`ttX`, `ttY`, `tipFree`) still apply and persist.
+    bridge.command(&format!(r#"{{"rev":{rev},"type":"artic","values":{{"epilarynx":0.1,"jaw":2.2,"ttX":6.3,"ttY":8.4}},"tipFree":false}}"#));
+    {
+        let s = cp.settings.read().unwrap();
+        assert_eq!(s.artic.get(ArticKey::Epilarynx), None);
+        assert_eq!(s.artic.get(ArticKey::Jaw), None);
+        assert_eq!(s.artic.get(ArticKey::TtX), Some(6.3));
+        assert_eq!(s.artic.get(ArticKey::TtY), Some(8.4));
+        assert!(!s.tip_free);
+    }
+    run_with(&mut c, &shared, &with_ring, &[], 256, |_| 256);
+    assert!((c.engine().voice().artic.target.epilarynx - 0.8).abs() < 1e-6, "artic command cannot clobber ring");
+    assert!((c.engine().voice().artic.target.jaw - 0.6).abs() < 1e-6, "artic command cannot clobber jaw");
+    assert!(!c.engine().voice().artic.tip_free);
+    assert_eq!((c.engine().voice().artic.target.tt_x, c.engine().voice().artic.target.tt_y), (6.3, 8.4));
+
+    // Moving another parameter does not clobber ring/twang either
+    let also_fry = VoiceParams { fry: 0.4, jaw: 1.5, ..with_ring };
+    run_with(&mut c, &shared, &also_fry, &[], 256, |_| 256);
+    assert!((c.engine().voice().artic.target.epilarynx - 0.8).abs() < 1e-6);
+    assert!((c.engine().voice().artic.target.jaw - 1.5).abs() < 1e-6);
+
+    // Freeing the tip works again
+    bridge.command(&format!(r#"{{"rev":{rev},"type":"artic","values":{{}},"tipFree":true}}"#));
+    run_with(&mut c, &shared, &also_fry, &[], 256, |_| 256);
+    assert!(c.engine().voice().artic.tip_free);
+}
+
+#[test]
+fn play_posture_does_not_leak_into_sing_speak_or_beatbox_while_ring_stays_active() {
+    use chimera::anatomy::human::NEUTRAL;
+    use chimera::phonetics::beatbox::beat_ready;
+
+    let extreme = VoiceParams {
+        rounding: 1.0,
+        lips_open: -0.3,
+        lip_protrude: 1.4,
+        jaw: 2.4,
+        tongue_x: 1.0,
+        tongue_y: 4.8,
+        tongue_root: 0.9,
+        tip_curl: 1.0,
+        soft_palate: 1.2,
+        larynx: 1.5,
+        false_folds: 1.0,
+        ring: 0.0,
+        ..params()
+    };
+
+    // In Sing, extreme Play parameters + pinned tongue tip produce bit-identical audio to neutral
+    let shared_a = Shared::default();
+    let mut clean = core_with(&Settings { mode: Mode::Sing, ..Default::default() }, &shared_a);
+    let out_clean = run(&mut clean, &shared_a, &[(0, on(57)), ((FS * 0.4) as usize, off(57))], (FS * 0.6) as usize, |_| 256);
+
+    let shared_b = Shared::default();
+    let settings_b = Settings { mode: Mode::Sing, artic: ArticPatch::default().with(ArticKey::TtX, 5.0).with(ArticKey::TtY, 9.5), tip_free: false, ..Default::default() };
+    let prepared_b = Prepared::of(&settings_b, &shared_b);
+    shared_b.restart(FS);
+    let mut with_extreme = Core::new(FS, &settings_b, &prepared_b, extreme, &shared_b);
+    shared_b.adopt(prepared_b);
+    let out_extreme = run_with(&mut with_extreme, &shared_b, &extreme, &[(0, on(57)), ((FS * 0.4) as usize, off(57))], (FS * 0.6) as usize, |_| 256);
+    assert!(out_clean.iter().zip(&out_extreme).all(|(a, b)| a.to_bits() == b.to_bits()), "Play posture leaked into Sing");
+    assert_eq!(with_extreme.engine().voice().artic.target.velum, NEUTRAL.velum);
+    assert!(with_extreme.engine().voice().artic.tip_free);
+
+    // Ring (epilarynx) STILL applies in Sing, Speak and Beatbox
+    let with_ring = VoiceParams { ring: 0.85, ..extreme };
+    for mode in [Mode::Sing, Mode::Speak, Mode::Beatbox, Mode::Play] {
+        shared_b.edit(|p| p.mode = Some(mode));
+        run_with(&mut with_extreme, &shared_b, &with_ring, &[], 256, |_| 256);
+        assert!((with_extreme.engine().voice().artic.target.epilarynx - 0.85).abs() < 1e-6, "{mode:?}: ring did not apply");
+        match mode {
+            Mode::Play => {
+                assert!((with_extreme.engine().voice().artic.target.jaw - 2.4).abs() < 1e-6, "Play posture returned");
+                assert!(!with_extreme.engine().voice().artic.tip_free, "pinned tip returned in Play");
+                assert_eq!((with_extreme.engine().voice().artic.target.tt_x, with_extreme.engine().voice().artic.target.tt_y), (5.0, 9.5));
+            }
+            Mode::Sing | Mode::Speak => {
+                assert!((with_extreme.engine().voice().artic.target.jaw - NEUTRAL.jaw).abs() < 1e-6, "{mode:?} stays neutral");
+                assert!((with_extreme.engine().voice().artic.target.velum - NEUTRAL.velum).abs() < 1e-6);
+                assert!(with_extreme.engine().voice().artic.tip_free);
+            }
+            Mode::Beatbox => {
+                let ready = beat_ready(BodyMix::MALE);
+                assert!((with_extreme.engine().voice().artic.target.jaw - ready.get(ArticKey::Jaw).unwrap()).abs() < 1e-6);
+                assert!(with_extreme.engine().voice().artic.tip_free);
+                // Switching body in Beatbox updates to the new body's ready posture
+                shared_b.send_voice(Engine::prepare_voice(FS, BodyMix::CHILD), BodyMix::CHILD);
+                run_with(&mut with_extreme, &shared_b, &with_ring, &[], 256, |_| 256);
+                let child_ready = beat_ready(BodyMix::CHILD);
+                assert!((with_extreme.engine().voice().artic.target.tb_y - child_ready.get(ArticKey::TbY).unwrap()).abs() < 1e-6);
+            }
+        }
+    }
+}
+
+#[test]
+fn play_mode_articulator_parameters_are_block_size_independent() {
+    let p = VoiceParams { jaw: 1.6, tongue_x: 3.6, tongue_y: 7.7, rounding: 0.8, lips_open: 1.4, soft_palate: 0.4, larynx: -0.6, ring: 0.5, ..params() };
+    let settings = Settings { mode: Mode::Play, ..Default::default() };
+    let events = [(100, on(57)), (10000, on(62)), (20000, off(57)), (30000, off(62))];
+    let n = FS as usize;
+    let render = |block: fn(usize) -> usize| {
+        let shared = Shared::default();
+        let prepared = Prepared::of(&settings, &shared);
+        shared.restart(FS);
+        let mut c = Core::new(FS, &settings, &prepared, p, &shared);
+        shared.adopt(prepared);
+        run_with(&mut c, &shared, &p, &events, n, block)
+    };
+    let reference = render(|_| 512);
+    assert!(peak(&reference) > 0.01);
+    for (name, block) in [("64", (|_| 64) as fn(usize) -> usize), ("441", |_| 441), ("varying", |k| 37 + (k * 83) % 700)] {
+        let out = render(block);
+        let first = out.iter().zip(&reference).position(|(a, b)| a.to_bits() != b.to_bits());
+        assert_eq!(first, None, "Play blocks of {name} differ from 512");
+    }
 }
