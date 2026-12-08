@@ -249,6 +249,8 @@ pub struct HumanVoice {
     base_abduction: f64,
     base_closure: f64,
     score_f0: Option<f64>,
+    /// time (s) `score_f0` has been continuously active since the current note started
+    score_f0_time: f64,
     lim_env: f64,
     lim_hold: i64,
     lim_hold_n: i64,
@@ -318,6 +320,7 @@ impl HumanVoice {
             base_abduction: 0.0,
             base_closure: 0.0,
             score_f0: None,
+            score_f0_time: 0.0,
             lim_env: 0.0,
             lim_hold: 0,
             lim_hold_n: crate::math::js_round(0.025 * fs_out) as i64,
@@ -381,11 +384,15 @@ impl HumanVoice {
         self.gate_target = clamp(level, 0.0, 1.5);
     }
 
-    /// Whether the voice's pitch has settled onto an active score target (within ~50 cents).
+    /// Whether the current scored pitch has been active long enough (~4 × `SCORE_GLIDE`) for a
+    /// detached note's 30 ms attack to have settled, independent of any ongoing controller bend.
     pub fn score_f0_settled(&self) -> bool {
-        let Some(target) = self.score_f0 else { return false };
-        let goal = target * self.bend;
-        goal > 0.0 && (self.f0 / goal - 1.0).abs() < 0.03
+        self.score_f0_time >= 0.12
+    }
+
+    /// Reset the scored-pitch age counter (e.g. when a new detached note starts over a tail).
+    pub fn reset_score_f0_age(&mut self) {
+        self.score_f0_time = 0.0;
     }
 
     fn apply_source(&mut self) {
@@ -552,8 +559,10 @@ impl HumanVoice {
             if pf.weight > 0.0 {
                 f0_target = (self.source.f0 * 0.02 + pf.value * pf.weight) / (0.02 + pf.weight);
                 self.score_f0 = Some(f0_target);
+                self.score_f0_time += dt;
             } else {
                 self.score_f0 = None;
+                self.score_f0_time = 0.0;
             }
             if js_trunc_i32(self.clock * 10.0) != js_trunc_i32((self.clock - dt) * 10.0) {
                 self.score.prune(t - 0.2);
@@ -563,6 +572,7 @@ impl HumanVoice {
             self.glottis.params.abduction = self.base_abduction;
             self.glottis.params.closure = self.base_closure;
             self.score_f0 = None;
+            self.score_f0_time = 0.0;
         }
         self.clock += dt;
         // contact constraint on the frame computed anyway; re-apply only if a correction was made

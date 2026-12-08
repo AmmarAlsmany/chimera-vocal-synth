@@ -209,12 +209,12 @@ time constant, so a controller's steps aren't heard. Pitch moves follow the Glid
 30 ms, range 5–600 ms) per mode:
 
 - **Sing:** legato note changes (a new pitch while a key is held), melismas, key-release fallbacks
-  and pitch bends once a detached note has landed on pitch (after the 50 ms landing window, and
-  excluding the initial return-to-centre reset of a carried MPE note-channel bend) glide with Glide,
-  floored at 30 ms (and at least 60 ms during unscored gaps). Detached notes, same-pitch reattacks
-  during an unfinished detached attack, and early or carried-reset bends on a detached note stay at
-  the fixed 30 ms scored time constant; bends during an already-gliding legato move keep the active
-  Glide.
+  and pitch bends once a detached note's pitch gesture has been active for 120 ms (excluding the
+  initial return-to-centre reset of a carried MPE note-channel bend) glide with Glide, floored at
+  30 ms (and at least 60 ms during unscored gaps). Detached notes, same-pitch reattacks during an
+  unfinished detached attack, and early or carried-reset bends on a detached note stay at the fixed
+  30 ms scored time constant; a first bend after a detached note's pitch gesture has ended uses the
+  60 ms unscored time constant; bends during an already-gliding legato move keep the active Glide.
 - **Play:** note changes and pitch bends glide across the full 5–600 ms range.
 - **Speak and Beatbox:** Glide has no effect (scored pitch contours and hums stay at their fixed
   30 ms time constant).

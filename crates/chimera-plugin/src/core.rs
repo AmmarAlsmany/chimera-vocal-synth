@@ -862,7 +862,8 @@ impl Core {
         self.note_channel[midi as usize] = channel;
         self.slide_origin[ch] = self.slide[ch];
         self.slide_landing[ch] = self.landing;
-        if channel != 0 && (self.bend[ch] - 0.5).abs() >= 0.01 {
+        // 1e-4 covers both 0.5 and 14-bit MIDI centre (8192/16383 ≈ 0.50003) without catching bends
+        if channel != 0 && (self.bend[ch] - 0.5).abs() >= 1e-4 {
             self.carried_bend |= 1 << ch;
         } else {
             self.carried_bend &= !(1 << ch);
@@ -907,7 +908,10 @@ impl Core {
                 match self.singer.sounding_note() {
                     Some(prev) if prev != midi => self.sing_gliding = true,
                     Some(_) => {}
-                    None => self.sing_gliding = false,
+                    None => {
+                        self.sing_gliding = false;
+                        self.engine.voice_mut().reset_score_f0_age();
+                    }
                 }
                 self.apply_glide();
                 self.singer.note_on(&mut self.engine, midi, velocity);
@@ -1322,18 +1326,21 @@ impl Core {
             Event::AllOff => self.stop_notes(),
             Event::Bend { channel, value } => {
                 let ch = (channel & 15) as usize;
-                let changed = if self.params.mpe { self.bend[ch] != value } else { self.last_bend != value };
-                let was_carried = self.carried_bend & (1 << ch) != 0;
-                self.carried_bend &= !(1 << ch);
+                let ch_changed = self.bend[ch] != value;
+                let changed = if self.params.mpe { ch_changed } else { self.last_bend != value };
+                let was_carried = ch_changed && (self.carried_bend & (1 << ch) != 0);
+                if ch_changed {
+                    self.carried_bend &= !(1 << ch);
+                }
                 self.bend[ch] = value;
                 self.last_bend = value;
                 let expr_ch = self.expr_channel as usize;
-                let carried_reset = was_carried && self.params.mpe && ch != 0 && (value - 0.5).abs() < 0.01;
+                // 1e-4 covers both 0.5 and 14-bit MIDI centre (8192/16383) without catching bends
+                let carried_reset = was_carried && self.params.mpe && ch != 0 && (value - 0.5).abs() < 1e-4;
                 if changed
                     && self.mode == Mode::Sing
                     && !self.sing_gliding
                     && (!self.params.mpe || ch == 0 || ch == expr_ch)
-                    && self.slide_landing[expr_ch] == 0
                     && !carried_reset
                     && self.engine.voice().score_f0_settled()
                 {
