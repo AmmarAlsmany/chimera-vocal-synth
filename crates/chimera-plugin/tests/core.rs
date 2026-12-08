@@ -1400,3 +1400,169 @@ fn clipboard_shortcuts_reach_the_editor() {
     }
     assert_eq!(*seen.lock().unwrap(), [EditAction::Cut, EditAction::Copy, EditAction::Paste, EditAction::SelectAll]);
 }
+
+#[test]
+fn glide_slows_legato_sung_notes_melismas_and_bends() {
+    use chimera::analysis::pitch::{YinOpts, yin_pitch};
+    let opts = YinOpts { min_f0: Some(100.0), max_f0: Some(600.0), ..Default::default() };
+    let measure_pitch = |samples: &[f32]| -> f64 {
+        let frame: Vec<f64> = samples.iter().map(|&x| x as f64).collect();
+        yin_pitch(&frame, FS, opts).f0
+    };
+    let s = FS as usize;
+    let at_150ms = (0.15 * FS) as usize;
+    let win = 1536;
+    let settle = (0.4 * FS) as usize;
+
+    // 1. Legato note change (A3 220 Hz -> A4 440 Hz)
+    let legato = |glide: f32| {
+        let shared = Shared::default();
+        let settings = Settings { lyrics: "ah ah".into(), ..Default::default() };
+        let mut c = core_with(&settings, &shared);
+        let p = VoiceParams { vibrato: 0.0, glide, ..params() };
+        run_with(&mut c, &shared, &p, &[(0, on(57))], settle, |_| 256);
+        let after = run_with(&mut c, &shared, &p, &[(0, on(69))], s, |_| 256);
+        (measure_pitch(&after[at_150ms..at_150ms + win]), measure_pitch(&after[s - win - 4096..s - 4096]), after)
+    };
+    let (short_mid, short_end, short_wav) = legato(0.03);
+    let (floor_mid, _, floor_wav) = legato(0.005);
+    let (long_mid, long_end, _) = legato(0.4);
+    eprintln!("legato A3->A4 @150ms: 5ms={floor_mid:.1} Hz, 30ms={short_mid:.1} Hz (end {short_end:.1}), 400ms={long_mid:.1} Hz (end {long_end:.1})");
+    assert!(short_wav.iter().zip(&floor_wav).all(|(a, b)| a.to_bits() == b.to_bits()), "Sing glide below 30 ms must stay at the 30 ms floor");
+    assert!(short_mid > 410.0 && short_mid < 450.0, "30 ms legato should be near 440 Hz by 150 ms, got {short_mid:.1} Hz");
+    assert!(long_mid > 240.0 && long_mid < 340.0, "400 ms legato should still be gliding at 150 ms, got {long_mid:.1} Hz");
+    assert!(short_mid - long_mid > 80.0, "400 ms glide should lag 30 ms glide at 150 ms: short={short_mid:.1}, long={long_mid:.1}");
+    assert!(long_end > 400.0 && long_end < 450.0, "400 ms legato should reach near 440 Hz by 1 s, got {long_end:.1} Hz");
+
+    // 2. Melisma ("ah -") and key-release fallback (A4 -> A3)
+    let melisma_f0 = |glide: f32| {
+        let shared = Shared::default();
+        let settings = Settings { lyrics: "ah -".into(), ..Default::default() };
+        let mut c = core_with(&settings, &shared);
+        let p = VoiceParams { vibrato: 0.0, glide, ..params() };
+        run_with(&mut c, &shared, &p, &[(0, on(57))], settle, |_| 256);
+        let up = run_with(&mut c, &shared, &p, &[(0, on(69))], s, |_| 256);
+        let down = run_with(&mut c, &shared, &p, &[(0, off(69))], s, |_| 256);
+        (measure_pitch(&up[at_150ms..at_150ms + win]), measure_pitch(&down[at_150ms..at_150ms + win]))
+    };
+    let (m_short_up, m_short_down) = melisma_f0(0.03);
+    let (m_long_up, m_long_down) = melisma_f0(0.4);
+    eprintln!("melisma @150ms: up 30ms={m_short_up:.1} vs 400ms={m_long_up:.1}; down 30ms={m_short_down:.1} vs 400ms={m_long_down:.1}");
+    assert!(m_short_up > 410.0 && m_short_up < 450.0, "30 ms melisma up: {m_short_up:.1} Hz");
+    assert!(m_long_up > 240.0 && m_long_up < 340.0, "400 ms melisma up: {m_long_up:.1} Hz");
+    assert!(m_short_down > 210.0 && m_short_down < 245.0, "30 ms fallback down: {m_short_down:.1} Hz");
+    assert!(m_long_down > 300.0 && m_long_down < 400.0, "400 ms fallback down should still be gliding: {m_long_down:.1} Hz");
+
+    // 3. Pitch bend during a held sung note (MPE channel 2: +12 semitones, A3 -> A4)
+    let bend_f0 = |glide: f32| {
+        let shared = Shared::default();
+        let settings = Settings { lyrics: "ah".into(), ..Default::default() };
+        let mut c = core_with(&settings, &shared);
+        let p = VoiceParams { vibrato: 0.0, glide, ..params() };
+        run_with(&mut c, &shared, &p, &[(0, on_ch(57, 2))], settle, |_| 256);
+        let after = run_with(&mut c, &shared, &p, &[(0, bend(2, 0.625))], s, |_| 256);
+        measure_pitch(&after[at_150ms..at_150ms + win])
+    };
+    let b_short = bend_f0(0.03);
+    let b_long = bend_f0(0.4);
+    eprintln!("bend +12st @150ms: 30ms={b_short:.1} Hz, 400ms={b_long:.1} Hz");
+    assert!(b_short > 410.0 && b_short < 450.0, "30 ms bend should be near 440 Hz by 150 ms, got {b_short:.1} Hz");
+    assert!(b_long > 250.0 && b_long < 350.0, "400 ms bend should still be gliding at 150 ms, got {b_long:.1} Hz");
+}
+
+#[test]
+fn fresh_sung_note_from_silence_starts_on_pitch_even_with_long_glide() {
+    use chimera::analysis::pitch::{YinOpts, yin_pitch};
+    let opts = YinOpts { min_f0: Some(100.0), max_f0: Some(700.0), ..Default::default() };
+    let measure_pitch = |samples: &[f32]| -> f64 {
+        let frame: Vec<f64> = samples.iter().map(|&x| x as f64).collect();
+        yin_pitch(&frame, FS, opts).f0
+    };
+    let shared = Shared::default();
+    // "stay" has an unvoiced [s, t] onset cluster before the vowel: source.f0 must not pull back to 110 Hz
+    let settings = Settings { lyrics: "stay ah".into(), ..Default::default() };
+    let mut c = core_with(&settings, &shared);
+    let p = VoiceParams { vibrato: 0.0, glide: 0.5, ..params() };
+    let win = 1536;
+    // First note from silence: C5 (523.25 Hz)
+    let first = run_with(&mut c, &shared, &p, &[(0, on(72))], (0.4 * FS) as usize, |_| 256);
+    let at_220ms = (0.22 * FS) as usize;
+    let f_first = measure_pitch(&first[at_220ms..at_220ms + win]);
+    assert!((1200.0 * (f_first / 523.25).log2()).abs() < 60.0, "first note from silence should start on C5, got {f_first:.1} Hz");
+    // Release, wait through silence, then sing a detached G4 (392.0 Hz)
+    run_with(&mut c, &shared, &p, &[(0, off(72))], (0.6 * FS) as usize, |_| 256);
+    let second = run_with(&mut c, &shared, &p, &[(0, on(67))], (0.4 * FS) as usize, |_| 256);
+    let at_120ms = (0.12 * FS) as usize;
+    let f_second = measure_pitch(&second[at_120ms..at_120ms + win]);
+    assert!((1200.0 * (f_second / 392.0).log2()).abs() < 60.0, "detached note after silence should start on G4, got {f_second:.1} Hz");
+    // A fresh note on an MPE channel that already carries a +12 st bend starts on the bent pitch
+    run_with(&mut c, &shared, &p, &[(0, off(67))], (0.6 * FS) as usize, |_| 256);
+    let bent = run_with(&mut c, &shared, &p, &[(0, bend(3, 0.625)), (128, on_ch(57, 3))], (0.4 * FS) as usize, |_| 256);
+    let f_bent = measure_pitch(&bent[at_220ms..at_220ms + win]);
+    assert!((1200.0 * (f_bent / 440.0).log2()).abs() < 60.0, "fresh note with pre-set MPE bend should start at 440 Hz, got {f_bent:.1} Hz");
+}
+
+#[test]
+fn glide_modes_play_speak_beatbox_and_mode_switch_f0() {
+    let s = FS as usize;
+    let short = VoiceParams { glide: 0.005, ..params() };
+    let long = VoiceParams { glide: 0.6, ..params() };
+
+    // Speak: Glide has no effect (bit-for-bit identical)
+    let speak_short = {
+        let shared = Shared::default();
+        let mut c = speaking("Hello there.", &shared);
+        run_with(&mut c, &shared, &short, &[(0, on(60))], s / 2, |_| 256)
+    };
+    let speak_long = {
+        let shared = Shared::default();
+        let mut c = speaking("Hello there.", &shared);
+        run_with(&mut c, &shared, &long, &[(0, on(60))], s / 2, |_| 256)
+    };
+    assert!(speak_short.iter().zip(&speak_long).all(|(a, b)| a.to_bits() == b.to_bits()), "Glide must not affect Speak mode");
+
+    // Beatbox: Glide has no effect (bit-for-bit identical on hum + pad)
+    let beat_short = {
+        let shared = Shared::default();
+        let mut c = beatboxing(". . . .", &shared);
+        run_with(&mut c, &shared, &short, &[(0, on(60)), (s / 8, on(67)), (s / 4, on(36))], s / 2, |_| 256)
+    };
+    let beat_long = {
+        let shared = Shared::default();
+        let mut c = beatboxing(". . . .", &shared);
+        run_with(&mut c, &shared, &long, &[(0, on(60)), (s / 8, on(67)), (s / 4, on(36))], s / 2, |_| 256)
+    };
+    assert!(beat_short.iter().zip(&beat_long).all(|(a, b)| a.to_bits() == b.to_bits()), "Glide must not affect Beatbox mode");
+
+    // Play: full 5..600 ms range still applies (5 ms reaches target faster than 30 ms)
+    let play_f0_at_20ms = |glide: f32| {
+        let shared = Shared::default();
+        let settings = Settings { mode: Mode::Play, f0: 220.0, ..Default::default() };
+        let mut c = core_with(&settings, &shared);
+        let p = VoiceParams { vibrato: 0.0, glide, ..params() };
+        run_with(&mut c, &shared, &p, &[(0, on(57))], (0.1 * FS) as usize, |_| 256);
+        run_with(&mut c, &shared, &p, &[(0, on(69))], (0.02 * FS) as usize, |_| 256);
+        c.engine().voice().glottis.params.f0
+    };
+    let p_5ms = play_f0_at_20ms(0.005);
+    let p_30ms = play_f0_at_20ms(0.03);
+    assert!(p_5ms > 420.0 && p_30ms < 360.0, "Play mode keeps 5 ms faster than 30 ms: 5ms={p_5ms:.1}, 30ms={p_30ms:.1}");
+
+    // Switching from Sing to Play restores Play's f0 instead of leaving Sing's last note
+    let shared = Shared::default();
+    let settings = Settings { mode: Mode::Sing, f0: 150.0, ..Default::default() };
+    let mut c = core_with(&settings, &shared);
+    run(&mut c, &shared, &[(0, on(72))], 2048, |_| 256);
+    assert!((c.engine().voice().source.f0 - 523.25).abs() < 0.1);
+    shared.edit(|p| p.mode = Some(Mode::Play));
+    run(&mut c, &shared, &[], 256, |_| 256);
+    assert_eq!(c.engine().voice().source.f0, 150.0, "leaving Sing must restore Play's pitch");
+
+    // Body switch in Sing preserves score_glide
+    shared.edit(|p| p.mode = Some(Mode::Sing));
+    run_with(&mut c, &shared, &long, &[], 256, |_| 256);
+    assert!((c.engine().voice().score_glide - 0.6).abs() < 1e-6);
+    shared.send_voice(Engine::prepare_voice(FS, BodyMix::FEMALE), BodyMix::FEMALE);
+    run_with(&mut c, &shared, &long, &[], 256, |_| 256);
+    assert!((c.engine().voice().score_glide - 0.6).abs() < 1e-6, "body switch must preserve score_glide");
+}

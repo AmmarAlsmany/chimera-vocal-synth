@@ -205,7 +205,15 @@ after it ends, its channel's expression still moves the release.
   nothing. Ableton Live sends MPE only with "Enable MPE Mode" on in the device's context menu.
 
 Pressure and brightness (the Breath and Bright dials included) glide to a new value with a 12 ms
-time constant, so a controller's steps aren't heard. Bend glides with the Glide dial.
+time constant, so a controller's steps aren't heard. Pitch moves follow the Glide parameter (default
+30 ms, range 5–600 ms) per mode:
+
+- **Sing:** legato note changes, melismas, key-release fallbacks and pitch bends glide with Glide,
+  floored at 30 ms; a fresh note from silence starts on pitch rather than sliding in from an
+  unrelated resting pitch.
+- **Play:** note changes and pitch bends glide across the full 5–600 ms range.
+- **Speak and Beatbox:** Glide has no effect (scored pitch contours and hums stay at their fixed
+  30 ms time constant).
 
 Through clap-wrapper's VST3 layer a controller keeps only its last value per block, so controllers
 move in block-sized steps there (the glides cover them), and a controller sent with a note arrives
