@@ -3,7 +3,7 @@
  * polling (docs/plugin.md, "One owner for each value"). Only the plugin's editor imports this.
  */
 import { engine } from "../audio/AudioEngine.ts";
-import { ARTIC_PARAMS, SOURCE_PARAMS, clipboardShortcuts, dbToVolume, gestureOpen, setRevision, type ArticParamMap } from "../audio/pluginBridge.ts";
+import { ARTIC_PARAMS, SOURCE_PARAMS, clearGestures, clipboardShortcuts, dbToVolume, gestureOpen, setRevision, type ArticParamMap } from "../audio/pluginBridge.ts";
 import { restTip, type ArticKey, type BeatStep, type BodyMix, type HumanArtic, type Syllable, type VoiceSource } from "../wasm/engine.ts";
 import { TELE_LABELS, decodeTelemetry } from "../worklet/telemetry.ts";
 import { clearPluginNotes, followPluginNote, roll, useSing } from "./singing.ts";
@@ -70,6 +70,7 @@ let linesGeneration = -1;
 
 /** The whole state, as a project was saved or restored: nothing the page held survives this. */
 function adopt(s: Snapshot): void {
+  clearGestures();
   revision = s.revision;
   setRevision(s.revision);
   syllablesVersion = s.syllablesVersion;
@@ -77,7 +78,8 @@ function adopt(s: Snapshot): void {
   const initial = useStore.getInitialState();
   const source = { ...initial.source, f0: s.settings.f0, voiced: s.settings.voiced } as VoiceSource;
   for (const [key, id] of Object.entries(SOURCE_PARAMS)) (source as unknown as Params)[key] = s.params[id];
-  const artic = { ...initial.artic, ...s.settings.artic } as HumanArtic;
+  // In v2 every Play articulator comes exclusively from host parameters (never `settings.artic`).
+  const artic = { ...initial.artic } as HumanArtic;
   for (const [key, map] of Object.entries(ARTIC_PARAMS) as [ArticKey, ArticParamMap][]) {
     if (s.params[map.id] !== undefined) artic[key] = map.fromParam(s.params[map.id]);
   }

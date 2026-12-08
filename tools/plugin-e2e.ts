@@ -199,10 +199,23 @@ try {
   const future = (await rollNotes()).filter((n) => n.t0 > clock + 0.5);
   check("nothing from the old voice's timeline is on the roll", future.length === 0, future);
 
+  // ---- the 2D anatomy face is read-only outside Play (cannot silently rewrite Play params)
+  const faceCanvas = page.locator(".anatomy canvas");
+  check("in Sing, the 2D face is read-only", (await faceCanvas.getAttribute("aria-label")) === "Vocal tract cross-section.");
+  const jawInSing = (await params()).jaw;
+  const fbox = (await faceCanvas.boundingBox())!;
+  await page.mouse.move(fbox.x + fbox.width * 0.65, fbox.y + fbox.height * 0.55);
+  await page.mouse.down();
+  await page.mouse.move(fbox.x + fbox.width * 0.65, fbox.y + fbox.height * 0.72, { steps: 4 });
+  await page.mouse.up();
+  await page.waitForTimeout(80);
+  check("dragging the 2D face in Sing does not move Play's jaw parameter", Math.abs((await params()).jaw - jawInSing) < 1e-5);
+
   // ---- Play
   await page.getByRole("radio", { name: "Play" }).click();
   await until("Play is saved", async () => (await state()).settings.mode === "play");
   await page.waitForSelector(".right-play");
+  check("in Play, the 2D face invites drags", ((await faceCanvas.getAttribute("aria-label")) ?? "").includes("Drag the tongue, tongue tip"));
   await page.screenshot({ path: `${outDir}/play.png` });
   // Play's main button: Breathe, then Stop while it breathes
   await page.getByRole("button", { name: "Breathe" }).click();
@@ -228,15 +241,41 @@ try {
   const jaw = page.getByRole("slider", { name: "Jaw" });
   await until("host automation moves the Jaw encoder", async () => (await jaw.getAttribute("aria-valuetext")) === "2.0 cm");
   await until("and opens the engine's jaw", async () => ((await tele())?.artic[0] ?? 0) > 1.8);
-  // Vowel map drag moves tongue_x / tongue_y host parameters
+  // Tongue tab includes the new Lateral knob, wired both ways
+  await page.getByRole("button", { name: "Tongue", exact: true }).click();
+  const lateral = page.getByRole("slider", { name: "Lateral" });
+  await lateral.focus();
+  await page.keyboard.press("End");
+  await until("Lateral knob moves the lateral host parameter", async () => Math.abs((await params()).lateral - 1) < 0.02);
+  await until("and moves lateral in the engine", async () => ((await tele())?.artic[15] ?? 0) > 0.85);
+  await host("param", "lateral=0.6");
+  await until("host automation moves the Lateral encoder", async () => (await lateral.getAttribute("aria-valuetext")) === "60 %");
+  await host("param", "lateral=0");
+  // Labiodental host parameter reaches the engine
+  await host("param", "labiodental=0.9");
+  await until("host labiodental parameter moves the engine", async () => ((await tele())?.artic[10] ?? 0) > 0.75);
+  await host("param", "labiodental=0");
+  // Automating tongue_tip_y pins tipFree=false; dragging the vowel map frees it again and moves tongue_x & tongue_y
+  await host("param", "tongue_tip_y=8.9");
+  await until("host tongue_tip_y automation auto-pins tipFree=false", async () => (await state()).settings.tipFree === false);
+  await until("and moves the engine's tongue tip", async () => Math.abs(((await tele())?.artic[4] ?? 0) - 8.9) < 0.25);
   const vmap = page.locator("canvas.vowel-map");
   const vbox = (await vmap.boundingBox())!;
   const beforeTbX = (await params()).tongue_x;
+  const beforeTbY = (await params()).tongue_y;
   await page.mouse.move(vbox.x + vbox.width * 0.18, vbox.y + vbox.height * 0.18);
   await page.mouse.down();
   await page.mouse.move(vbox.x + vbox.width * 0.82, vbox.y + vbox.height * 0.82, { steps: 4 });
   await page.mouse.up();
-  await until("dragging the vowel map moves tongue_x/tongue_y host parameters", async () => Math.abs((await params()).tongue_x - beforeTbX) > 0.15);
+  await until("dragging the vowel map moves tongue_x and tongue_y host parameters", async () => {
+    const p = await params();
+    return Math.abs(p.tongue_x - beforeTbX) > 0.15 && Math.abs(p.tongue_y - beforeTbY) > 0.15;
+  });
+  await until("and frees the tongue tip again", async () => (await state()).settings.tipFree === true);
+  await until("and closes the vowel-map host gestures", async () => {
+    const g = await (await host("gestures")).text();
+    return g.includes("end tongue_x") && g.includes("end tongue_y");
+  });
   // Throat → Twang shares the `ring` host parameter with Sing's Ring
   await page.getByRole("button", { name: "Throat", exact: true }).click();
   await host("param", "ring=0.75");
@@ -251,12 +290,12 @@ try {
   await page.getByRole("radio", { name: "Sing" }).click();
   await until("back to Sing", async () => (await state()).settings.mode === "sing");
 
-  // ---- a project restored while the window is open (v1 Settings.artic migrates to host params)
-  await host("restore", JSON.stringify({ version: 1, lyrics: "la la land", body: { female: 0, child: 1 }, mode: "play", artic: { jaw: 1.5, lipWidth: 0.2 }, tipFree: true, voiced: true, f0: 300, startSyllable: 0 }));
+  // ---- a project restored while the window is open (v1 Settings.artic migrates without truncating 2D handle bounds)
+  await host("restore", JSON.stringify({ version: 1, lyrics: "la la land", body: { female: 0, child: 1 }, mode: "play", artic: { jaw: 2.55, lipWidth: 0.2, ttX: 6.2, ttY: 7.4 }, tipFree: false, voiced: true, f0: 300, startSyllable: 0 }));
   await until("a restore replaces the mode on the page", async () => (await page.locator(".right-play").count()) === 1);
-  await until("v1 posture migrated to host parameters", async () => {
+  await until("v1 posture migrated to host parameters without truncation", async () => {
     const p = await params();
-    return Math.abs(p.jaw - 1.5) < 1e-4 && Math.abs(p.rounding - 0.8) < 1e-4;
+    return Math.abs(p.jaw - 2.55) < 1e-4 && Math.abs(p.rounding - 0.8) < 1e-4 && Math.abs(p.tongue_tip_x - 6.2) < 1e-4 && Math.abs(p.tongue_tip_y - 7.4) < 1e-4;
   });
   // a page that hasn't seen the restore yet can't overwrite it
   await page.evaluate(() => window.ipc!.postMessage(JSON.stringify({ rev: -2, type: "lyrics", text: "stale" })));
@@ -274,7 +313,7 @@ try {
   await reopened.waitForSelector(".topbar");
   check("a reopened window shows the project", (await reopened.locator(".lyrics textarea").inputValue()) === "la la land");
   const after = await state();
-  check("and sent nothing back", after.settings.lyrics === "la la land" && after.settings.body.child === 1 && after.settings.version === 2 && after.settings.artic.jaw === undefined && Math.abs(after.params.jaw - 1.5) < 1e-4 && after.settings.f0 === 300, { settings: after.settings, jaw: after.params.jaw });
+  check("and sent nothing back", after.settings.lyrics === "la la land" && after.settings.body.child === 1 && after.settings.version === 2 && Object.keys(after.settings.artic ?? {}).length === 0 && after.settings.tipFree === false && Math.abs(after.params.jaw - 2.55) < 1e-4 && after.settings.f0 === 300, { settings: after.settings, jaw: after.params.jaw });
   await reopened.close();
 
   // ---- the live spectrum: the output's samples reach the page's analysers

@@ -33,8 +33,12 @@ export const ARTIC_PARAMS: Partial<Record<ArticKey, ArticParamMap>> = {
   jaw: same("jaw"),
   tbX: same("tongue_x"),
   tbY: same("tongue_y"),
+  ttX: same("tongue_tip_x"),
+  ttY: same("tongue_tip_y"),
   root: same("tongue_root"),
   ttCurl: same("tip_curl"),
+  labiodental: same("labiodental"),
+  lateral: same("lateral"),
   velum: same("soft_palate"),
   larynx: same("larynx"),
   epilarynx: same("ring"),
@@ -55,10 +59,23 @@ let revision = -1;
 export function setRevision(r: number): void {
   revision = r;
 }
+/** The revision currently adopted: active pointer drags compare against this to cancel on restore. */
+export function currentRevision(): number {
+  return revision;
+}
+
+/** End any open local parameter gestures (called on state restore so host values take effect immediately). */
+export function clearGestures(): void {
+  for (const [id, timer] of gestures) {
+    clearTimeout(timer);
+    ipc({ type: "paramEnd", id });
+  }
+  gestures.clear();
+}
 
 /** A command to Rust. */
 export function ipc(message: Record<string, unknown>): void {
-  window.ipc?.postMessage(JSON.stringify({ ...message, rev: revision }));
+  if (typeof window !== "undefined") window.ipc?.postMessage(JSON.stringify({ ...message, rev: revision }));
 }
 
 /** Move a host parameter (plain value), as one gesture until the moves stop. */

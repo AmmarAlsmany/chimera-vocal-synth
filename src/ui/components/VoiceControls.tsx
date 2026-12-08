@@ -57,6 +57,7 @@ export function VoiceControls() {
       encoders: [
         { label: "Root", value: a.root, min: -0.9, max: 0.9, onChange: (v) => setArtic({ root: v }), format: signedCm },
         { label: "Tip curl", value: a.ttCurl, min: 0, max: 1, onChange: (v) => setArtic({ ttCurl: v }), format: pct },
+        { label: "Lateral", value: a.lateral, min: 0, max: 1, onChange: (v) => setArtic({ lateral: v }), format: pct },
       ],
     },
     {
