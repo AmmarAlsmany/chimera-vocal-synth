@@ -7,11 +7,11 @@ use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
-use chimera::anatomy::human::{ArticPatch, BodyMix};
+use chimera::anatomy::human::BodyMix;
 use chimera::control::beat_player::BeatPlayer;
 use chimera::control::score::Label;
 use chimera::engine::{Engine, default_f0};
-use chimera::phonetics::beatbox::{BeatStep, beat_ready};
+use chimera::phonetics::beatbox::BeatStep;
 use chimera::phonetics::syllables::lyrics_to_syllables;
 use chimera::voice::human_voice::{SourcePatch, TELE_LABELS};
 use nih_plug::params::internals::ParamPtr;
@@ -29,11 +29,11 @@ const NOT_BUILT: &str = "<!doctype html><body style='background:#000;color:#fff;
 /// Scalars at the head of a `/poll` response (f64, little-endian), in order: revision,
 /// syllablesVersion, cursor, sung, note, noteSerial, busyNs, audioNs, loadPeak, faulted, playing, the
 /// telemetry's female, child, spokenSerial, spokenLine, spokenGeneration, spokenT0, linesGeneration,
-/// speechCursor, beatStep, beatRunning, beatFollowing, hostBpm, the number of output samples, and the
-/// number of telemetry values. Those follow (see
-/// `TELE_HEADER`), then the `TELE_LABELS` bytes of active labels if there was telemetry, then the
-/// samples as f32. Keep in step with `src/ui/pluginState.ts`.
-pub const POLL_HEADER: usize = 25;
+/// speechCursor, beatStep, beatRunning, beatFollowing, hostBpm, tipFree, the number of output
+/// samples, and the number of telemetry values. Those follow (see `TELE_HEADER`), then the
+/// `TELE_LABELS` bytes of active labels if there was telemetry, then the samples as f32. Keep in
+/// step with `src/ui/pluginState.ts`.
+pub const POLL_HEADER: usize = 26;
 
 /// The editor window's first size, and the limits of its grip (points).
 pub const WINDOW_DEFAULT: (u32, u32) = (1280, 800);
@@ -143,7 +143,7 @@ enum Command {
     Cursor { index: usize },
     Body { body: BodyMix },
     Mode { mode: Mode },
-    Artic { values: ArticPatch, #[serde(rename = "tipFree")] tip_free: Option<bool> },
+    Artic { #[serde(rename = "tipFree")] tip_free: Option<bool> },
     /// the voice settings that aren't host parameters (`voiced`, `f0`)
     Source { values: SourcePatch },
     Hold { on: bool },
@@ -182,14 +182,32 @@ pub struct Bridge {
     params: Arc<ChimeraParams>,
     shared: Arc<Shared>,
     host: Box<dyn ParamHost>,
-    /// parameters with a gesture open: ended when the window closes, because the page's timer dies
-    /// with it and clap-wrapper's VST3 layer ignores automation on a parameter whose gesture is open
-    open_gestures: Mutex<Vec<String>>,
+    /// `(revision, ids)` of parameters with an open host gesture: ended when the window closes or
+    /// when a state restore bumps `revision`.
+    open_gestures: Mutex<(u32, Vec<String>)>,
 }
 
 impl Bridge {
     pub fn new(params: Arc<ChimeraParams>, shared: Arc<Shared>, host: Box<dyn ParamHost>) -> Bridge {
-        Bridge { params, shared, host, open_gestures: Mutex::new(Vec::new()) }
+        let rev = shared.revision.load(Ordering::Relaxed);
+        Bridge { params, shared, host, open_gestures: Mutex::new((rev, Vec::new())) }
+    }
+
+    /// If a state restore bumped `revision` while editor gestures were open, close those stale
+    /// host gestures without writing any parameter values back.
+    fn flush_stale_gestures(&self) {
+        let rev = self.shared.revision.load(Ordering::Relaxed);
+        let stale = {
+            let mut open = self.open_gestures.lock().unwrap_or_else(|e| e.into_inner());
+            if open.0 == rev {
+                return;
+            }
+            open.0 = rev;
+            std::mem::take(&mut open.1)
+        };
+        for id in stale {
+            self.host.end(&id);
+        }
     }
 
     /// Answer a request for this path.
@@ -241,6 +259,7 @@ impl Bridge {
 
     /// The whole state, for the page to start from.
     fn state(&self) -> Reply {
+        self.flush_stale_gestures();
         let s = &self.shared;
         // read the revision first: a restore during this reply then shows as a change to read again
         let revision = s.revision.load(Ordering::Relaxed);
@@ -248,7 +267,7 @@ impl Bridge {
         Reply::json(&serde_json::json!({
             "revision": revision,
             "syllablesVersion": version,
-            "settings": *self.params.settings.read().unwrap_or_else(|e| e.into_inner()),
+            "settings": self.params.settings.read_snapshot(),
             "params": self.param_values(),
             "syllables": *s.syllables.lock().unwrap_or_else(|e| e.into_inner()),
             "cursor": s.cursor.load(Ordering::Relaxed),
@@ -259,6 +278,7 @@ impl Bridge {
     }
 
     fn poll(&self) -> Vec<u8> {
+        self.flush_stale_gestures();
         self.host.tick();
         let s = &self.shared;
         s.watch();
@@ -292,6 +312,7 @@ impl Bridge {
             s.beat_running.load(Ordering::Relaxed) as u8 as f64,
             s.beat_following.load(Ordering::Relaxed) as u8 as f64,
             f64::from_bits(s.host_bpm.load(Ordering::Relaxed)),
+            (!s.tip_pinned.load(Ordering::Acquire)) as u8 as f64,
             scope.len() as f64,
             n as f64,
         ];
@@ -314,25 +335,28 @@ impl Bridge {
 
     /// A command from the page (JSON). One that doesn't parse is ignored.
     pub fn command(&self, json: &str) {
+        self.flush_stale_gestures();
         let Ok(Envelope { rev, command }) = serde_json::from_str::<Envelope>(json) else { return };
         let current = rev == self.shared.revision.load(Ordering::Relaxed);
         match command {
             // the host's, so outside the transaction; an open gesture must end even if stale
             Command::Param { id, value } => {
-                if current {
+                if current && value.is_finite() {
                     let mut open = self.open_gestures.lock().unwrap_or_else(|e| e.into_inner());
-                    if !open.contains(&id) {
-                        self.host.begin(&id);
-                        open.push(id.clone());
+                    if open.0 == rev && rev == self.shared.revision.load(Ordering::Relaxed) {
+                        if !open.1.contains(&id) {
+                            self.host.begin(&id);
+                            open.1.push(id.clone());
+                        }
+                        drop(open);
+                        self.host.set(&id, value);
                     }
-                    drop(open);
-                    self.host.set(&id, value);
                 }
             }
             Command::ParamEnd { id } => {
                 let mut open = self.open_gestures.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(i) = open.iter().position(|x| *x == id) {
-                    open.remove(i);
+                if let Some(i) = open.1.iter().position(|x| *x == id) {
+                    open.1.remove(i);
                     drop(open);
                     self.host.end(&id);
                 }
@@ -387,36 +411,17 @@ impl Bridge {
                 shared.send_speech(plan_lines(&speech, body, g2p()), false);
             }
             Command::Mode { mode } => {
-                let mut s = settings();
-                s.mode = mode;
-                // a beatboxer waits with the jaw nearly closed: part of the same change, so that a
-                // note held in the old mode or a restore can't come between them
-                let ready = (mode == Mode::Beatbox).then(|| beat_ready(s.body));
-                if let Some(ready) = &ready {
-                    s.artic.merge(ready);
-                }
-                drop(s);
-                shared.edit(|p| {
-                    p.mode = Some(mode);
-                    if let Some(ready) = &ready {
-                        p.artic.merge(ready);
-                    }
-                });
+                settings().mode = mode;
+                // Beatbox's ready posture lives in `Core::apply_artic` so switching modes never
+                // overwrites Play's host parameters or `Settings.artic`.
+                shared.edit(|p| p.mode = Some(mode));
             }
-            Command::Artic { values, tip_free } => {
-                {
-                    let mut s = settings();
-                    s.artic.merge(&values);
-                    if let Some(t) = tip_free {
-                        s.tip_free = t;
-                    }
-                }
-                shared.edit(|p| {
-                    p.artic.merge(&values);
-                    if tip_free.is_some() {
-                        p.tip_free = tip_free;
-                    }
-                });
+            Command::Artic { tip_free } => {
+                // Every Play articulator is a host parameter; only `tip_free` travels here.
+                // `set_tip_free` writes the single atomic shared with `Core` and `PersistedSettings`.
+                let Some(t) = tip_free else { return };
+                settings().tip_free = t;
+                self.params.settings.set_tip_free(t);
             }
             Command::Source { values } => {
                 {
@@ -509,7 +514,8 @@ impl Bridge {
 
     /// The window closed: end what the page can no longer end.
     pub fn close(&self) {
-        for id in std::mem::take(&mut *self.open_gestures.lock().unwrap_or_else(|e| e.into_inner())) {
+        let open = std::mem::take(&mut self.open_gestures.lock().unwrap_or_else(|e| e.into_inner()).1);
+        for id in open {
             self.host.end(&id);
         }
         self.shared.clear_ui_keys();

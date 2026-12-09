@@ -241,7 +241,7 @@ export class AnatomyRenderer {
     a: HumanArtic,
     tele: TelemetryMessage | null,
     view: ViewFlags,
-    opts: { hover: HandleId | null; drag: HandleId | null; dt: number; formants: number[]; slots: Slot[]; info: string[] },
+    opts: { hover: HandleId | null; drag: HandleId | null; showHandles?: boolean; dt: number; formants: number[]; slots: Slot[]; info: string[] },
   ): void {
     this.clock += opts.dt;
     const G = this.geometry(model, f, a);
@@ -326,7 +326,7 @@ export class AnatomyRenderer {
 
     if (tele) this.drawTurbulence(ctx, model, f, tele);
     if (view.calipers) this.drawCalipers(ctx, f);
-    this.drawHandles(ctx, model, f, a, opts.hover, opts.drag);
+    if (opts.showHandles !== false) this.drawHandles(ctx, model, f, a, opts.hover, opts.drag);
     this.drawReadouts(ctx, opts.formants, opts.info, opts.slots);
   }
 

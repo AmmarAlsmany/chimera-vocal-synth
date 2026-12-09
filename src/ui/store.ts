@@ -179,8 +179,9 @@ export const useStore = create<State>((set, get) => ({
     const prev = get().mode;
     if (prev === m) return;
     if (inPlugin) {
-      // Rust stops the notes and the breath when the mode changes, and sets Beatbox's posture
-      set((s) => ({ mode: m, heldNotes: [], hold: false, artic: m === "beatbox" ? { ...s.artic, ...beatReady(s.body) } : s.artic }));
+      // Rust stops the notes and the breath when the mode changes, and applies Beatbox's posture
+      // on the audio thread without overwriting Play's host parameters
+      set({ mode: m, heldNotes: [], hold: false });
       engine.pluginMode(m);
       return;
     }

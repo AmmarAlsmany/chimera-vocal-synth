@@ -5,16 +5,16 @@
 //! [`Core::reset`] don't block, allocate or free. The audio thread only `try_lock`s, and what it
 //! replaces it hands back through [`Pending`] for the main thread to free.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
 
-use chimera::anatomy::human::{ArticKey, ArticPatch, BodyMix};
+use chimera::anatomy::human::{ArticKey, ArticPatch, BodyMix, NEUTRAL, rest_tip};
 use chimera::control::score::{Gesture, Label};
 use chimera::control::singer::{Singer, syllables_from};
 use chimera::engine::{Engine, SUB_BLOCK};
 use chimera::math::{exp, midi_to_hz, pow};
 use chimera::phonetics::Syllable;
-use chimera::phonetics::beatbox::{BEAT_PRESETS, BeatStep, parse_beat};
+use chimera::phonetics::beatbox::{BEAT_PRESETS, BeatStep, beat_ready, parse_beat};
 use chimera::phonetics::sing::LiveSyllable;
 use chimera::phonetics::syllables::lyrics_to_syllables;
 use chimera::voice::human_voice::{DEFAULT_SOURCE, HumanVoice, SCORE_GLIDE, SourcePatch, TELE_LABELS, VoiceTelemetry};
@@ -147,16 +147,93 @@ struct Hum {
     accent: f64,
 }
 
+/// Current [`Settings`] schema version. Version 2 moves the Play-mode mouth, tongue and throat
+/// articulators out of `Settings.artic` into host parameters (keeping `ttX`/`ttY` and `tip_free`).
+pub const SETTINGS_VERSION: u32 = 2;
+
+/// A missing `version` field in legacy JSON deserializes as v1 so migration still runs.
+fn legacy_settings_version() -> u32 {
+    1
+}
+
+/// Metadata for a host-automatable articulator parameter: permanent ID, engine key, range
+/// (matching `ARTIC_SPECS`), neutral default, and whether the host parameter is inverted
+/// (`1 - value`, for Rounding).
+#[derive(Clone, Copy, Debug)]
+pub struct ArticParamDef {
+    pub id: &'static str,
+    pub key: ArticKey,
+    pub min: f32,
+    pub max: f32,
+    pub default: f32,
+    pub invert: bool,
+}
+
+impl ArticParamDef {
+    /// Convert an engine articulator value to its clamped host parameter value.
+    pub fn from_artic(self, val: f64) -> f32 {
+        let p = if self.invert { 1.0 - val } else { val };
+        (p as f32).clamp(self.min, self.max)
+    }
+
+    /// Convert a host parameter value to its engine articulator value.
+    pub fn to_artic(self, param: f32) -> f64 {
+        if self.invert { 1.0 - param as f64 } else { param as f64 }
+    }
+}
+
+/// Neutral resting tongue-tip coordinates (template cm) for `NEUTRAL` jaw and tongue body.
+pub fn default_tip() -> (f32, f32) {
+    let t = rest_tip(NEUTRAL.jaw, NEUTRAL.tb_x, NEUTRAL.tb_y);
+    (t.x as f32, t.y as f32)
+}
+
+/// All 15 Play-mode mouth, tongue and throat host parameters added in Settings v2.
+/// Ranges match the engine's `ARTIC_SPECS` (and 2D anatomy handle bounds) so v1 poses and handle
+/// drags are preserved without truncation and every place of articulation is reachable.
+pub fn artic_param_defs() -> [ArticParamDef; 15] {
+    let (tx, ty) = default_tip();
+    [
+        ArticParamDef { id: "rounding", key: ArticKey::LipWidth, min: 0.0, max: 1.0, default: (1.0 - NEUTRAL.lip_width) as f32, invert: true },
+        ArticParamDef { id: "lips_open", key: ArticKey::LipAp, min: -0.4, max: 2.4, default: NEUTRAL.lip_ap as f32, invert: false },
+        ArticParamDef { id: "lip_protrude", key: ArticKey::LipProt, min: -0.2, max: 1.5, default: NEUTRAL.lip_prot as f32, invert: false },
+        ArticParamDef { id: "jaw", key: ArticKey::Jaw, min: -0.1, max: 2.6, default: NEUTRAL.jaw as f32, invert: false },
+        ArticParamDef { id: "tongue_x", key: ArticKey::TbX, min: 1.0, max: 4.8, default: NEUTRAL.tb_x as f32, invert: false },
+        ArticParamDef { id: "tongue_y", key: ArticKey::TbY, min: 4.8, max: 9.2, default: NEUTRAL.tb_y as f32, invert: false },
+        ArticParamDef { id: "tongue_tip_x", key: ArticKey::TtX, min: 3.5, max: 8.0, default: tx, invert: false },
+        ArticParamDef { id: "tongue_tip_y", key: ArticKey::TtY, min: 5.0, max: 10.8, default: ty, invert: false },
+        ArticParamDef { id: "tongue_root", key: ArticKey::Root, min: -1.0, max: 1.0, default: NEUTRAL.root as f32, invert: false },
+        ArticParamDef { id: "tip_curl", key: ArticKey::TtCurl, min: 0.0, max: 1.0, default: NEUTRAL.tt_curl as f32, invert: false },
+        ArticParamDef { id: "labiodental", key: ArticKey::Labiodental, min: 0.0, max: 1.0, default: NEUTRAL.labiodental as f32, invert: false },
+        ArticParamDef { id: "lateral", key: ArticKey::Lateral, min: 0.0, max: 1.0, default: NEUTRAL.lateral as f32, invert: false },
+        ArticParamDef { id: "soft_palate", key: ArticKey::Velum, min: -0.25, max: 1.4, default: NEUTRAL.velum as f32, invert: false },
+        ArticParamDef { id: "larynx", key: ArticKey::Larynx, min: -1.6, max: 1.6, default: NEUTRAL.larynx as f32, invert: false },
+        ArticParamDef { id: "false_folds", key: ArticKey::Ventricular, min: 0.0, max: 1.0, default: NEUTRAL.ventricular as f32, invert: false },
+    ]
+}
+
+/// The pre-existing `ring` host parameter (Sing's Ring / Play's Twang: `ArticKey::Epilarynx`).
+pub const RING_PARAM_DEF: ArticParamDef = ArticParamDef { id: "ring", key: ArticKey::Epilarynx, min: 0.0, max: 1.0, default: NEUTRAL.epilarynx as f32, invert: false };
+
+/// Whether `k` is owned by a host parameter.
+pub fn is_param_artic(k: ArticKey) -> bool {
+    k == RING_PARAM_DEF.key || artic_param_defs().iter().any(|d| d.key == k)
+}
+
 /// What a project saves besides the host parameters.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
+    #[serde(default = "legacy_settings_version")]
     pub version: u32,
     pub lyrics: String,
     pub body: BodyMix,
     pub mode: Mode,
-    /// the articulators changed from neutral
+    /// Legacy v1 posture storage; empty in version 2+ (migrated to host parameters by `migrate_state`).
     pub artic: ArticPatch,
+    /// When true, the tongue tip rests behind the lower incisors (`rest_tip`); automating or moving
+    /// `tongue_tip_x`/`tongue_tip_y` pins it (`false`), and dragging the vowel map or double-clicking
+    /// the tip frees it again.
     pub tip_free: bool,
     pub voiced: bool,
     /// the pitch set by hand, in Play mode (Hz)
@@ -169,7 +246,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { version: 1, lyrics: DEFAULT_LYRICS.to_string(), body: BodyMix::MALE, mode: Mode::Sing, artic: ArticPatch::default(), tip_free: true, voiced: true, f0: 110.0, start_syllable: 0, speech: SpeechSettings::default(), beat: BeatSettings::default() }
+        Settings { version: SETTINGS_VERSION, lyrics: DEFAULT_LYRICS.to_string(), body: BodyMix::MALE, mode: Mode::Sing, artic: ArticPatch::default(), tip_free: true, voiced: true, f0: 110.0, start_syllable: 0, speech: SpeechSettings::default(), beat: BeatSettings::default() }
     }
 }
 
@@ -189,6 +266,58 @@ pub struct VoiceParams {
     pub restart: bool,
     /// MIDI channels 1–15 are MPE note channels, each with its own bend and slide
     pub mpe: bool,
+    /// Play-mode mouth, tongue and throat articulators (in host parameter units)
+    pub rounding: f32,
+    pub lips_open: f32,
+    pub lip_protrude: f32,
+    pub jaw: f32,
+    pub tongue_x: f32,
+    pub tongue_y: f32,
+    pub tongue_tip_x: f32,
+    pub tongue_tip_y: f32,
+    pub tongue_root: f32,
+    pub tip_curl: f32,
+    pub labiodental: f32,
+    pub lateral: f32,
+    pub soft_palate: f32,
+    pub larynx: f32,
+    pub false_folds: f32,
+}
+
+impl Default for VoiceParams {
+    fn default() -> Self {
+        let s = DEFAULT_SOURCE;
+        let (tx, ty) = default_tip();
+        VoiceParams {
+            vibrato: 35.0,
+            vibrato_rate: s.vibrato_rate as f32,
+            breath: s.pressure as f32,
+            pressed: s.tension as f32,
+            bright: s.brightness as f32,
+            breathy: s.breathiness as f32,
+            rough: s.roughness as f32,
+            fry: s.fry as f32,
+            glide: SCORE_GLIDE as f32,
+            ring: NEUTRAL.epilarynx as f32,
+            restart: true,
+            mpe: true,
+            rounding: (1.0 - NEUTRAL.lip_width) as f32,
+            lips_open: NEUTRAL.lip_ap as f32,
+            lip_protrude: NEUTRAL.lip_prot as f32,
+            jaw: NEUTRAL.jaw as f32,
+            tongue_x: NEUTRAL.tb_x as f32,
+            tongue_y: NEUTRAL.tb_y as f32,
+            tongue_tip_x: tx,
+            tongue_tip_y: ty,
+            tongue_root: NEUTRAL.root as f32,
+            tip_curl: NEUTRAL.tt_curl as f32,
+            labiodental: NEUTRAL.labiodental as f32,
+            lateral: NEUTRAL.lateral as f32,
+            soft_palate: NEUTRAL.velum as f32,
+            larynx: NEUTRAL.larynx as f32,
+            false_folds: NEUTRAL.ventricular as f32,
+        }
+    }
 }
 
 /// What the host says about the transport this block.
@@ -235,7 +364,6 @@ pub struct UiNote {
 #[derive(Default)]
 pub struct Pending {
     pub artic: ArticPatch,
-    pub tip_free: Option<bool>,
     pub source: SourcePatch,
     pub hold: Option<bool>,
     pub mode: Option<Mode>,
@@ -352,6 +480,14 @@ pub struct Shared {
     pub syllables_version: AtomicU32,
     /// bumped when a state restore replaces everything
     pub revision: AtomicU32,
+    /// Single source of truth for whether Play's tongue tip is pinned (`true` = pinned to
+    /// `tongue_tip_x`/`tongue_tip_y`, `false` = free, following `rest_tip`). Shared lock-free
+    /// between `PersistedSettings`, tip parameter callbacks, `Bridge`, `/poll` and `Core` so save,
+    /// rendering and editor always observe the same ordered state.
+    pub tip_pinned: Arc<AtomicBool>,
+    /// True when `ChimeraParams` callbacks (or `ui_harness`) drive `tip_pinned` directly; false in
+    /// standalone `Core` unit tests that pass `VoiceParams` without `ChimeraParams`.
+    pub callbacks_drive_tip: AtomicBool,
     pub cursor: AtomicI32,
     /// syllable sounding now (−1: none)
     pub sung: AtomicI32,
@@ -590,6 +726,9 @@ pub struct Core {
     params: VoiceParams,
     /// the Hold breath toggle (Play)
     hold: bool,
+    /// when true the tongue tip rests behind the lower incisors (`rest_tip`); moving `tongue_tip_x`
+    /// or `tongue_tip_y` pins it (`false`), and `Pending.tip_free = Some(true)` frees it again
+    tip_free: bool,
     /// keys down in Play, oldest first
     play_keys: Vec<u8>,
     /// Sing's note-to-note glide state
@@ -686,6 +825,7 @@ impl Core {
             mode: settings.mode,
             params,
             hold: false,
+            tip_free: settings.tip_free,
             play_keys: Vec::with_capacity(128),
             sing_glide: SingGlide::Off,
             host_keys: 0,
@@ -733,10 +873,10 @@ impl Core {
             tele_every: (sample_rate / TELEMETRY_RATE) as i64,
         };
         core.engine.set_source(&SourcePatch { f0: Some(settings.f0), voiced: Some(settings.voiced), ..Default::default() });
-        core.engine.set_artic(&settings.artic, Some(settings.tip_free));
         core.engine.set_beat_steps(&settings.beat.steps);
         core.engine.set_beat_tempo(Some(settings.beat.bpm), Some(settings.beat.swing));
-        core.apply_params();
+        shared.tip_pinned.store(!settings.tip_free, Ordering::Release);
+        core.apply_params_with_snap(true);
         core.settle_expression();
         // a voice's first control step sizes some of its buffers: not on the audio thread
         core.engine.render(&mut [0.0; SUB_BLOCK]);
@@ -786,6 +926,10 @@ impl Core {
     }
 
     fn apply_params(&mut self) {
+        self.apply_params_with_snap(false);
+    }
+
+    fn apply_params_with_snap(&mut self, snap: bool) {
         let p = self.params;
         if self.singer.vibrato != p.vibrato as f64 {
             self.singer.vibrato = p.vibrato as f64;
@@ -807,10 +951,78 @@ impl Core {
             glide: Some(source_glide),
             ..Default::default()
         });
-        self.engine.set_artic(&ArticPatch::default().with(ArticKey::Epilarynx, p.ring as f64), None);
+        self.apply_artic(snap);
         self.glide_expression();
         // the MPE switch changes which channels bend what
         self.update_bend();
+    }
+
+    /// Apply the authoritative base articulation for the current mode.
+    ///
+    /// - In `Play`, every mouth, tongue and throat host parameter drives the airway directly (with
+    ///   `tongue_tip_x`/`tongue_tip_y` active when `!tip_free`, and `rest_tip` when `tip_free`).
+    /// - In `Sing` and `Speak`, the base stays neutral so a held Play posture or automation lane
+    ///   never fights planned gestures or leaves the soft palate open during oral sounds.
+    /// - In `Beatbox`, the base is the body's ready posture (`beat_ready`), without mutating Play's
+    ///   host parameters.
+    /// - `ring` (epilarynx) applies in every mode: Sing exposes it as Ring and Play as Twang.
+    ///
+    /// When `snap` is true (at `Core::new` and on mode transitions, when nothing is sounding), live
+    /// articulator positions and velocities jump to the new posture so the very first note or hit
+    /// after switching modes never sounds through the previous mode's posture.
+    fn apply_artic(&mut self, snap: bool) {
+        let p = self.params;
+        let mut a = ArticPatch::default();
+        for k in ArticKey::ALL {
+            a.set(k, NEUTRAL.get(k));
+        }
+        let tip_free = match self.mode {
+            Mode::Play => {
+                a.set(ArticKey::LipWidth, 1.0 - p.rounding as f64);
+                a.set(ArticKey::LipAp, p.lips_open as f64);
+                a.set(ArticKey::LipProt, p.lip_protrude as f64);
+                a.set(ArticKey::Jaw, p.jaw as f64);
+                a.set(ArticKey::TbX, p.tongue_x as f64);
+                a.set(ArticKey::TbY, p.tongue_y as f64);
+                a.set(ArticKey::Root, p.tongue_root as f64);
+                a.set(ArticKey::TtCurl, p.tip_curl as f64);
+                a.set(ArticKey::Labiodental, p.labiodental as f64);
+                a.set(ArticKey::Lateral, p.lateral as f64);
+                a.set(ArticKey::Velum, p.soft_palate as f64);
+                a.set(ArticKey::Larynx, p.larynx as f64);
+                a.set(ArticKey::Ventricular, p.false_folds as f64);
+                if !self.tip_free {
+                    a.set(ArticKey::TtX, p.tongue_tip_x as f64);
+                    a.set(ArticKey::TtY, p.tongue_tip_y as f64);
+                }
+                self.tip_free
+            }
+            Mode::Sing | Mode::Speak => true,
+            Mode::Beatbox => {
+                a.merge(&beat_ready(self.engine.info().body));
+                true
+            }
+        };
+        if tip_free {
+            let rest = rest_tip(
+                a.get(ArticKey::Jaw).unwrap_or(NEUTRAL.jaw),
+                a.get(ArticKey::TbX).unwrap_or(NEUTRAL.tb_x),
+                a.get(ArticKey::TbY).unwrap_or(NEUTRAL.tb_y),
+            );
+            a.set(ArticKey::TtX, rest.x);
+            a.set(ArticKey::TtY, rest.y);
+        }
+        a.set(ArticKey::Epilarynx, p.ring as f64);
+        if snap {
+            let v = self.engine.voice_mut();
+            v.artic.tip_free = tip_free;
+            v.artic.snap(&a);
+            let x = v.artic.x;
+            v.airway.apply(&x, 0.0);
+            v.airway.net.snap_to_targets();
+        } else {
+            self.engine.set_artic(&a, Some(tip_free));
+        }
     }
 
     /// The engine's bend: the key's transposition, the wheel, and the sounding note's own bend.
@@ -1140,6 +1352,8 @@ impl Core {
             self.engine.install_voice(&mut voice, body);
             self.singer.body = body;
             p.retired_voice = Some(voice);
+            // Beatbox's ready posture depends on the body
+            self.apply_artic(true);
         }
         if let Some(syllables) = p.syllables.take() {
             p.retired_syllables = Some(self.singer.set_syllables(syllables));
@@ -1165,16 +1379,17 @@ impl Core {
             self.mode = mode;
             self.hold = false;
             self.update_gate();
-            self.apply_params();
+            // Snap the destination mode's base posture so a note or hit in the same block never
+            // sounds through the previous mode's posture (e.g. an open Play velum).
+            self.apply_params_with_snap(true);
         }
         if p.source != SourcePatch::default() {
             self.engine.set_source(&p.source);
             p.source = SourcePatch::default();
         }
-        if !p.artic.is_empty() || p.tip_free.is_some() {
-            self.engine.set_artic(&p.artic, p.tip_free);
+        if !p.artic.is_empty() {
             p.artic = ArticPatch::default();
-            p.tip_free = None;
+            self.apply_artic(false);
         }
         if let Some(hold) = p.hold.take() {
             self.hold = hold;
@@ -1292,9 +1507,19 @@ impl Core {
     /// Start of a block: what the editor sent, the host parameters, the transport.
     pub fn begin_block(&mut self, params: &VoiceParams, transport: Transport, shared: &Shared) {
         self.host_playing = transport.playing;
+        let params_changed = *params != self.params;
+        let tip_moved = params.tongue_tip_x != self.params.tongue_tip_x || params.tongue_tip_y != self.params.tongue_tip_y;
+        self.params = *params;
+        // Read `tip_pinned` before `intake` so a mode switch into Play in the same block snaps
+        // directly to the new tip state rather than snapping to the previous one.
+        if tip_moved && !shared.callbacks_drive_tip.load(Ordering::Relaxed) {
+            shared.tip_pinned.store(true, Ordering::Release);
+        }
+        let tip_free = !shared.tip_pinned.load(Ordering::Acquire);
+        let tip_free_changed = tip_free != self.tip_free;
+        self.tip_free = tip_free;
         self.intake(shared);
-        if *params != self.params {
-            self.params = *params;
+        if params_changed || tip_free_changed {
             self.apply_params();
         }
         self.follow_transport(transport, shared);

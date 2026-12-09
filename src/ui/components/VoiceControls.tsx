@@ -47,23 +47,24 @@ export function VoiceControls() {
       name: "Mouth",
       encoders: [
         { label: "Rounding", value: 1 - a.lipWidth, min: 0, max: 1, onChange: (v) => setArtic({ lipWidth: 1 - v }), format: pct },
-        { label: "Lips open", value: a.lipAp, min: -0.3, max: 2.2, onChange: (v) => setArtic({ lipAp: v }), format: cm },
-        { label: "Protrude", value: a.lipProt, min: -0.1, max: 1.4, onChange: (v) => setArtic({ lipProt: v }), format: cm },
-        { label: "Jaw", value: a.jaw, min: 0, max: 2.4, onChange: (v) => setArtic({ jaw: v }), format: cm },
+        { label: "Lips open", value: a.lipAp, min: -0.4, max: 2.4, onChange: (v) => setArtic({ lipAp: v }), format: cm },
+        { label: "Protrude", value: a.lipProt, min: -0.2, max: 1.5, onChange: (v) => setArtic({ lipProt: v }), format: cm },
+        { label: "Jaw", value: a.jaw, min: -0.1, max: 2.6, onChange: (v) => setArtic({ jaw: v }), format: cm },
       ],
     },
     {
       name: "Tongue",
       encoders: [
-        { label: "Root", value: a.root, min: -0.9, max: 0.9, onChange: (v) => setArtic({ root: v }), format: signedCm },
+        { label: "Root", value: a.root, min: -1.0, max: 1.0, onChange: (v) => setArtic({ root: v }), format: signedCm },
         { label: "Tip curl", value: a.ttCurl, min: 0, max: 1, onChange: (v) => setArtic({ ttCurl: v }), format: pct },
+        { label: "Lateral", value: a.lateral, min: 0, max: 1, onChange: (v) => setArtic({ lateral: v }), format: pct },
       ],
     },
     {
       name: "Throat",
       encoders: [
-        { label: "Soft palate", value: a.velum, min: -0.25, max: 1.2, onChange: (v) => setArtic({ velum: v }), format: (v) => (v <= 0 ? { value: "Shut", unit: "" } : { value: v.toFixed(2), unit: "cm²" }) },
-        { label: "Larynx", value: a.larynx, min: -1.5, max: 1.5, onChange: (v) => setArtic({ larynx: v }), format: signedCm },
+        { label: "Soft palate", value: a.velum, min: -0.25, max: 1.4, onChange: (v) => setArtic({ velum: v }), format: (v) => (v <= 0 ? { value: "Shut", unit: "" } : { value: v.toFixed(2), unit: "cm²" }) },
+        { label: "Larynx", value: a.larynx, min: -1.6, max: 1.6, onChange: (v) => setArtic({ larynx: v }), format: signedCm },
         { label: "Twang", value: a.epilarynx, min: 0, max: 1, onChange: (v) => setArtic({ epilarynx: v }), format: pct },
         { label: "False folds", value: a.ventricular, min: 0, max: 1, onChange: (v) => setArtic({ ventricular: v }), format: pct },
       ],

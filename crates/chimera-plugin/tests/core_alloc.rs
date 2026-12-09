@@ -36,7 +36,7 @@ unsafe impl GlobalAlloc for Counting {
 static A: Counting = Counting;
 
 fn params() -> VoiceParams {
-    VoiceParams { vibrato: 35.0, vibrato_rate: 6.0, breath: 8.0, pressed: 0.5, bright: 0.25, breathy: 0.15, rough: 0.1, fry: 0.0, glide: 0.06, ring: 0.0, restart: true, mpe: true }
+    VoiceParams { breath: 8.0, ..VoiceParams::default() }
 }
 
 #[test]
@@ -109,23 +109,40 @@ fn the_audio_threads_path_does_not_allocate() {
         }
         // the editor's commands
         shared.ui_note(UiNote { midi: 60, velocity: 96.0, on: true });
+        shared.tip_pinned.store(round % 2 != 0, std::sync::atomic::Ordering::Release);
         shared.edit(|p| {
             p.source = SourcePatch { voiced: Some(round % 2 == 0), f0: Some(200.0), ..Default::default() };
-            p.artic = ArticPatch::default().with(ArticKey::Jaw, 1.0);
-            p.tip_free = Some(true);
+            p.artic = ArticPatch::default().with(ArticKey::TtX, 6.2).with(ArticKey::TtY, 8.1);
+            p.mode = Some(if round % 2 == 0 { Mode::Play } else { Mode::Sing });
             p.cursor = Some(1);
         });
         measured(&mut c, &params(), t, &mut buf, &[]);
         shared.ui_note(UiNote { midi: 60, velocity: 96.0, on: false });
-        // a parameter moved
-        let moved = VoiceParams { breathy: 0.1 * round as f32, ring: 0.1 * round as f32, mpe: round % 2 == 0, ..params() };
+        // parameters moved, including Play-mode articulators (tip, labiodental, lateral too)
+        let moved = VoiceParams {
+            breathy: 0.1 * round as f32,
+            ring: 0.1 * round as f32,
+            mpe: round % 2 == 0,
+            rounding: 0.15 * round as f32,
+            jaw: 0.4 + 0.3 * round as f32,
+            tongue_x: 2.0 + 0.4 * round as f32,
+            tongue_y: 6.0 + 0.4 * round as f32,
+            tongue_tip_x: 5.5 + 0.3 * round as f32,
+            tongue_tip_y: 8.0 + 0.4 * round as f32,
+            labiodental: 0.2 * round as f32,
+            lateral: 0.2 * round as f32,
+            soft_palate: -0.15 + 0.2 * round as f32,
+            larynx: -0.5 + 0.25 * round as f32,
+            false_folds: 0.1 * round as f32,
+            ..params()
+        };
         measured(&mut c, &moved, t, &mut buf, &[]);
-        // Play mode and back
+        // Play mode (automating mouth articulators live) and back
         shared.edit(|p| {
             p.mode = Some(Mode::Play);
             p.hold = Some(true);
         });
-        measured(&mut c, &params(), t, &mut buf, &[Event::NoteOn { midi: 57, velocity: 96.0, channel: 0 }]);
+        measured(&mut c, &moved, t, &mut buf, &[Event::NoteOn { midi: 57, velocity: 96.0, channel: 0 }]);
         measured(&mut c, &params(), t, &mut buf, &[Event::NoteOff { midi: 57 }]);
         // Speak: a note, the buttons, new plans, the chart, a long line
         shared.edit(|p| p.mode = Some(Mode::Speak));

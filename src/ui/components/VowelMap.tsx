@@ -1,6 +1,7 @@
 import { useRef } from "react";
 import { usePhosphor } from "../usePhosphor.ts";
 import { engine } from "../../audio/AudioEngine.ts";
+import { currentRevision } from "../../audio/pluginBridge.ts";
 import { useStore } from "../store.ts";
 import { blendLog, sameBody, type BodyMix } from "../body.ts";
 import { useModel } from "../useModel.ts";
@@ -16,7 +17,7 @@ import { nearestVowel } from "./AnatomyView.tsx";
  */
 export function VowelMap() {
   const model = useModel();
-  const dragging = useRef(false);
+  const dragging = useRef<number | null>(null);
   const range = () => {
     const b = useStore.getState().body;
     const at = (male: number, female: number, child: number) => blendLog(b, { male, female, child });
@@ -87,13 +88,20 @@ export function VowelMap() {
       ref={ref}
       className="vowel-map"
       onPointerDown={(e) => {
-        dragging.current = true;
+        dragging.current = currentRevision();
         (e.target as Element).setPointerCapture(e.pointerId);
         apply(e);
       }}
-      onPointerMove={(e) => dragging.current && apply(e)}
-      onPointerUp={() => (dragging.current = false)}
-      onPointerCancel={() => (dragging.current = false)}
+      onPointerMove={(e) => {
+        if (dragging.current === null) return;
+        if (dragging.current !== currentRevision()) {
+          dragging.current = null;
+          return;
+        }
+        apply(e);
+      }}
+      onPointerUp={() => (dragging.current = null)}
+      onPointerCancel={() => (dragging.current = null)}
       aria-label="Vowel map. Drag to morph between vowels."
       role="slider"
       aria-valuetext="vowel position"

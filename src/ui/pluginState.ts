@@ -3,15 +3,15 @@
  * polling (docs/plugin.md, "One owner for each value"). Only the plugin's editor imports this.
  */
 import { engine } from "../audio/AudioEngine.ts";
-import { ARTIC_PARAMS, SOURCE_PARAMS, clipboardShortcuts, dbToVolume, gestureOpen, setRevision } from "../audio/pluginBridge.ts";
-import type { BeatStep, BodyMix, HumanArtic, Syllable, VoiceSource } from "../wasm/engine.ts";
+import { ARTIC_PARAMS, SOURCE_PARAMS, clearGestures, clipboardShortcuts, dbToVolume, gestureOpen, setRevision, type ArticParamMap } from "../audio/pluginBridge.ts";
+import { restTip, type ArticKey, type BeatStep, type BodyMix, type HumanArtic, type Syllable, type VoiceSource } from "../wasm/engine.ts";
 import { TELE_LABELS, decodeTelemetry } from "../worklet/telemetry.ts";
 import { clearPluginNotes, followPluginNote, roll, useSing } from "./singing.ts";
 import { followSpoken, useSpeech } from "./speech.ts";
 import { useStore } from "./store.ts";
 
 /** Scalars at the head of a `/poll` response: POLL_HEADER in crates/chimera-plugin/src/bridge.rs. */
-const POLL_HEADER = 25;
+const POLL_HEADER = 26;
 /** Parameters are read every this many frames: about 20 times a second. */
 const PARAMS_EVERY = 3;
 /** The engine-load readout's window (ms). */
@@ -70,6 +70,7 @@ let linesGeneration = -1;
 
 /** The whole state, as a project was saved or restored: nothing the page held survives this. */
 function adopt(s: Snapshot): void {
+  clearGestures();
   revision = s.revision;
   setRevision(s.revision);
   syllablesVersion = s.syllablesVersion;
@@ -77,8 +78,16 @@ function adopt(s: Snapshot): void {
   const initial = useStore.getInitialState();
   const source = { ...initial.source, f0: s.settings.f0, voiced: s.settings.voiced } as VoiceSource;
   for (const [key, id] of Object.entries(SOURCE_PARAMS)) (source as unknown as Params)[key] = s.params[id];
-  const artic = { ...initial.artic, ...s.settings.artic } as HumanArtic;
-  for (const [key, id] of Object.entries(ARTIC_PARAMS)) (artic as unknown as Params)[key] = s.params[id];
+  // In v2 every Play articulator comes exclusively from host parameters (never `settings.artic`).
+  const artic = { ...initial.artic } as HumanArtic;
+  for (const [key, map] of Object.entries(ARTIC_PARAMS) as [ArticKey, ArticParamMap][]) {
+    if (s.params[map.id] !== undefined) artic[key] = map.fromParam(s.params[map.id]);
+  }
+  if (s.settings.tipFree) {
+    const tip = restTip(artic.jaw, artic.tbX, artic.tbY);
+    artic.ttX = tip.x;
+    artic.ttY = tip.y;
+  }
   const { mic, ...beat } = s.settings.beat;
   useStore.setState({ started: true, mode: s.settings.mode, body: s.settings.body, source, artic, tipFree: s.settings.tipFree, volume: dbToVolume(s.params.gain), hold: false, heldNotes: [], mic, beat: { ...beat, playing: false, following: false, hostBpm: 0 } });
   useSing.setState({ lyrics: s.settings.lyrics, syllables: s.syllables, cursor: s.cursor, vibrato: s.params.vibrato });
@@ -95,8 +104,20 @@ function followParams(p: Params): void {
     if (!gestureOpen(id) && p[id] !== (st.source as unknown as Params)[key]) (source ??= {} as Partial<VoiceSource>)[key as "fry"] = p[id];
   }
   let artic: Partial<HumanArtic> | null = null;
-  for (const [key, id] of Object.entries(ARTIC_PARAMS)) {
-    if (!gestureOpen(id) && p[id] !== (st.artic as unknown as Params)[key]) (artic ??= {} as Partial<HumanArtic>)[key as "epilarynx"] = p[id];
+  for (const [key, map] of Object.entries(ARTIC_PARAMS) as [ArticKey, ArticParamMap][]) {
+    if (st.tipFree && (key === "ttX" || key === "ttY")) continue;
+    const raw = p[map.id];
+    if (raw === undefined || gestureOpen(map.id)) continue;
+    const val = map.fromParam(raw);
+    if (val !== st.artic[key]) (artic ??= {} as Partial<HumanArtic>)[key] = val;
+  }
+  if (st.tipFree) {
+    const next = artic ? { ...st.artic, ...artic } : st.artic;
+    const tip = restTip(next.jaw, next.tbX, next.tbY);
+    if (Math.abs(tip.x - st.artic.ttX) > 1e-6 || Math.abs(tip.y - st.artic.ttY) > 1e-6) {
+      (artic ??= {} as Partial<HumanArtic>).ttX = tip.x;
+      artic.ttY = tip.y;
+    }
   }
   const volume = dbToVolume(p.gain);
   const patch: Partial<ReturnType<typeof useStore.getState>> = {};
@@ -118,7 +139,7 @@ async function poll(): Promise<void> {
   const r = await request("/poll");
   const buf = await r.arrayBuffer();
   const h = new Float64Array(buf, 0, POLL_HEADER);
-  const [rev, syllables, cursor, sung, note, serial, busyNs, audioNs, , faulted, , female, child, spokenSerial, spokenLine, spokenGeneration, spokenT0, lines, speechCursor, beatStep, beatRunning, beatFollowing, hostBpm, samples, n] = h;
+  const [rev, syllables, cursor, sung, note, serial, busyNs, audioNs, , faulted, , female, child, spokenSerial, spokenLine, spokenGeneration, spokenT0, lines, speechCursor, beatStep, beatRunning, beatFollowing, hostBpm, tipFreeNum, samples, n] = h;
   if (n > 0) {
     const { t, nPh, nOr } = decodeTelemetry(new Float64Array(buf, 8 * POLL_HEADER, n), new Uint8Array(buf, 8 * (POLL_HEADER + n), TELE_LABELS));
     // a new voice's clock starts from zero: what's on the roll belongs to the old timeline
@@ -160,6 +181,16 @@ async function poll(): Promise<void> {
   void followSpoken(spokenSerial, spokenLine, spokenGeneration, spokenT0);
   const beat = useStore.getState().beat;
   if (beat.playing !== !!beatRunning || beat.following !== !!beatFollowing || beat.hostBpm !== hostBpm) useStore.setState({ beat: { ...beat, playing: !!beatRunning, following: !!beatFollowing, hostBpm } });
+  const liveTipFree = tipFreeNum !== 0;
+  const curSt = useStore.getState();
+  if (liveTipFree !== curSt.tipFree && !gestureOpen("tongue_tip_x") && !gestureOpen("tongue_tip_y")) {
+    if (liveTipFree) {
+      const tip = restTip(curSt.artic.jaw, curSt.artic.tbX, curSt.artic.tbY);
+      useStore.setState({ tipFree: true, artic: { ...curSt.artic, ttX: tip.x, ttY: tip.y } });
+    } else {
+      useStore.setState({ tipFree: false });
+    }
+  }
   const clock = engine.voiceClock() ?? 0;
   followPluginNote(note, sung, serial, clock);
   if (note !== shownNote) {
